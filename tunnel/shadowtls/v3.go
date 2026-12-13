@@ -171,14 +171,25 @@ func relayHandshakeV3(clientConn, destConn net.Conn, password string, serverRand
 
 // verifiedConn 是鉴权后的连接：双向数据均包装为伪 TLS application_data
 // 记录 + 逐帧 HMAC（链S 写 / 链C 读，tag 回喂），规格 §4.4。
+// maxReadRecordLength 接收帧长度上限：RFC 5246/8446 允许的最大 TLS 记录
+// 密文长度（2^14 + 2048，含 padding 与各类开销），真实 TLS 栈的任何合法
+// 记录都不会超过它；超出即为畸形帧，拒绝按声明长度分配内存
+const maxReadRecordLength = (1 << 14) + 2048
+
+// readRecordBufferSize 常规帧缓冲容量：5B 头 + 最大记录密文。单帧长度上限
+// 保证任何合法帧都能放进一块这样的缓冲，从而支持跨帧整体复用（稳态零分配）
+const readRecordBufferSize = tlsHeaderSize + maxReadRecordLength
+
 type verifiedConn struct {
 	net.Conn
-	writeMu    sync.Mutex
-	hmacAdd    hash.Hash // 链S：写侧生成
-	hmacVerify hash.Hash // 链C：读侧验证
-	pending    []byte
-	readBuffer []byte
-	readOffset int
+	writeMu      sync.Mutex
+	hmacAdd      hash.Hash // 链S：写侧生成
+	hmacVerify   hash.Hash // 链C：读侧验证
+	pending      []byte    // 当前帧未消费的 payload（帧的子切片）
+	pendingFrame []byte    // 当前帧的完整切片（保留完整 cap，供耗尽后回收复用）
+	readBuffer   []byte    // 半读状态的帧缓冲（deadline 中断后跨调用续读）
+	spare        []byte    // 已耗尽、可整体复用的空闲帧缓冲
+	readOffset   int
 }
 
 func newVerifiedConn(conn net.Conn, hmacAdd, hmacVerify hash.Hash) *verifiedConn {
@@ -213,8 +224,11 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 				return 0, common.NewError("application data verification failed")
 			}
 			c.pending = frame[tlsHMACHeaderSize:]
+			c.pendingFrame = frame
 			if len(c.pending) == 0 {
-				// 空 payload 帧：继续读下一帧，避免向调用方返回 (0, nil)
+				// 空 payload 帧：立即回收整帧缓冲并继续读下一帧，
+				// 避免向调用方返回 (0, nil)
+				c.recycleFrame()
 				continue
 			}
 			return c.readPending(p), nil
@@ -226,10 +240,20 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 }
 
 // readRecord 完整读入一个记录；半帧状态跨调用保留，使 deadline 只中断
-// 当前 Read 而不丢已读字节
+// 当前 Read 而不丢已读字节。
+//
+// 缓冲策略：单帧长度上限保证任何合法帧都放得进 readRecordBufferSize 的
+// 缓冲——上一帧 pending 耗尽后该缓冲转入 spare 整体复用，稳态每连接仅
+// 一块 16KB 缓冲、读帧零分配；畸形超大 length 直接拒绝，不再按声明长度
+// 分配（防单帧内存暴涨）
 func (c *verifiedConn) readRecord() ([]byte, error) {
 	if c.readBuffer == nil {
-		c.readBuffer = make([]byte, tlsHeaderSize)
+		if cap(c.spare) >= readRecordBufferSize {
+			c.readBuffer = c.spare[:tlsHeaderSize]
+		} else {
+			c.readBuffer = make([]byte, tlsHeaderSize, readRecordBufferSize)
+		}
+		c.spare = nil
 	}
 	if c.readOffset < tlsHeaderSize {
 		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:tlsHeaderSize])
@@ -241,7 +265,10 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 		if length < hmacSize {
 			return nil, common.NewError("malformed record length")
 		}
-		c.readBuffer = append(c.readBuffer, make([]byte, length)...)
+		if length > maxReadRecordLength {
+			return nil, common.NewError("record length exceeds limit: " + strconv.Itoa(length))
+		}
+		c.readBuffer = c.readBuffer[:tlsHeaderSize+length]
 	}
 	if c.readOffset < len(c.readBuffer) {
 		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:])
@@ -259,7 +286,21 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 func (c *verifiedConn) readPending(p []byte) int {
 	n := copy(p, c.pending)
 	c.pending = c.pending[n:]
+	if len(c.pending) == 0 {
+		c.recycleFrame()
+	}
 	return n
+}
+
+// recycleFrame 帧消费完毕：缓冲转入 spare 供下一帧整体复用。
+// 必须用完整帧切片（pendingFrame）而非 pending 子切片——后者 cap 少了
+// 9 字节头，永远达不到复用容量阈值
+func (c *verifiedConn) recycleFrame() {
+	if c.pendingFrame != nil && cap(c.spare) < readRecordBufferSize {
+		c.spare = c.pendingFrame[:0]
+	}
+	c.pending = nil
+	c.pendingFrame = nil
 }
 
 func (c *verifiedConn) Write(p []byte) (int, error) {
