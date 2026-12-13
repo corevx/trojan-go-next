@@ -26,6 +26,7 @@ trojan-go
 # Dev artifacts
 .tool-versions
 CLAUDE.md
+PLAN.md
 demos/
 .claude/
 
