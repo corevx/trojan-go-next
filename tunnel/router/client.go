@@ -33,95 +33,8 @@ const (
 
 const MaxPacketSize = 1024 * 8
 
-func matchDomain(list []*v2router.Domain, target string) bool {
-	for _, d := range list {
-		switch d.GetType() {
-		case v2router.Domain_Full:
-			domain := d.GetValue()
-			if domain == target {
-				log.Tracef("domain %s hit domain(full) rule: %s", target, domain)
-				return true
-			}
-		case v2router.Domain_Domain:
-			domain := d.GetValue()
-			if strings.HasSuffix(target, domain) {
-				idx := strings.Index(target, domain)
-				if idx == 0 || target[idx-1] == '.' {
-					log.Tracef("domain %s hit domain rule: %s", target, domain)
-					return true
-				}
-			}
-		case v2router.Domain_Plain:
-			// keyword
-			if strings.Contains(target, d.GetValue()) {
-				log.Tracef("domain %s hit keyword rule: %s", target, d.GetValue())
-				return true
-			}
-		case v2router.Domain_Regex:
-			matched, err := regexp.Match(d.GetValue(), []byte(target))
-			if err != nil {
-				log.Error("invalid regex", d.GetValue())
-				return false
-			}
-			if matched {
-				log.Tracef("domain %s hit regex rule: %s", target, d.GetValue())
-				return true
-			}
-		default:
-			log.Debug("unknown rule type:", d.GetType().String())
-		}
-	}
-	return false
-}
-
-func matchIP(list []*v2router.CIDR, target net.IP) bool {
-	isIPv6 := true
-	len := net.IPv6len
-	if target.To4() != nil {
-		len = net.IPv4len
-		isIPv6 = false
-	}
-	for _, c := range list {
-		n := int(c.GetPrefix())
-		mask := net.CIDRMask(n, 8*len)
-		cidrIP := net.IP(c.GetIp())
-		if cidrIP.To4() != nil { // IPv4 CIDR
-			if isIPv6 {
-				continue
-			}
-		} else { // IPv6 CIDR
-			if !isIPv6 {
-				continue
-			}
-		}
-		subnet := &net.IPNet{IP: cidrIP.Mask(mask), Mask: mask}
-		if subnet.Contains(target) {
-			return true
-		}
-	}
-	return false
-}
-
-func newIPAddress(address *tunnel.Address) (*tunnel.Address, error) {
-	ip, err := address.ResolveIP()
-	if err != nil {
-		return nil, common.NewError("router failed to resolve ip").Base(err)
-	}
-	newAddress := &tunnel.Address{
-		IP:   ip,
-		Port: address.Port,
-	}
-	if ip.To4() != nil {
-		newAddress.AddressType = tunnel.IPv4
-	} else {
-		newAddress.AddressType = tunnel.IPv6
-	}
-	return newAddress, nil
-}
-
 type Client struct {
-	domains        [3][]*v2router.Domain
-	cidrs          [3][]*v2router.CIDR
+	rules          *compiledRules
 	defaultPolicy  int
 	domainStrategy int
 	underlay       tunnel.Client
@@ -135,33 +48,25 @@ func (c *Client) Route(address *tunnel.Address) int {
 		if c.domainStrategy == IPOnDemand {
 			resolvedIP, err := newIPAddress(address)
 			if err == nil {
-				for i := Block; i <= Proxy; i++ {
-					if matchIP(c.cidrs[i], resolvedIP.IP) {
-						return i
-					}
+				if policy := c.rules.matchIP(resolvedIP.IP); policy != -1 {
+					return policy
 				}
 			}
 		}
-		for i := Block; i <= Proxy; i++ {
-			if matchDomain(c.domains[i], address.DomainName) {
-				return i
-			}
+		if policy := c.rules.matchDomain(address.DomainName); policy != -1 {
+			return policy
 		}
 		if c.domainStrategy == IPIfNonMatch {
 			resolvedIP, err := newIPAddress(address)
 			if err == nil {
-				for i := Block; i <= Proxy; i++ {
-					if matchIP(c.cidrs[i], resolvedIP.IP) {
-						return i
-					}
+				if policy := c.rules.matchIP(resolvedIP.IP); policy != -1 {
+					return policy
 				}
 			}
 		}
 	} else {
-		for i := Block; i <= Proxy; i++ {
-			if matchIP(c.cidrs[i], address.IP) {
-				return i
-			}
+		if policy := c.rules.matchIP(address.IP); policy != -1 {
+			return policy
 		}
 	}
 	return c.defaultPolicy
@@ -276,8 +181,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 	}
 
 	client := &Client{
-		domains:  [3][]*v2router.Domain{},
-		cidrs:    [3][]*v2router.CIDR{},
+		rules:    newCompiledRules(),
 		underlay: underlay,
 		direct:   direct,
 		ctx:      ctx,
@@ -317,7 +221,9 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 			log.Error(err)
 		} else {
 			log.Infof("geoip:%s loaded", code)
-			client.cidrs[c.strategy] = append(client.cidrs[c.strategy], cidrs...)
+			for _, cidr := range cidrs {
+				client.rules.addCIDRRule(c.strategy, cidr)
+			}
 		}
 	}
 
@@ -350,13 +256,15 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 				for _, domain := range domainList {
 					for _, attr := range domain.GetAttribute() {
 						if strings.EqualFold(attrWanted, attr.GetKey()) {
-							client.domains[c.strategy] = append(client.domains[c.strategy], domain)
+							client.rules.addDomainRule(c.strategy, domain)
 							found = true
 						}
 					}
 				}
 			} else {
-				client.domains[c.strategy] = append(client.domains[c.strategy], domainList...)
+				for _, domain := range domainList {
+					client.rules.addDomainRule(c.strategy, domain)
+				}
 				found = true
 			}
 			if found {
@@ -371,7 +279,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 
 	domainInfo := loadCode(cfg, "domain:")
 	for _, info := range domainInfo {
-		client.domains[info.strategy] = append(client.domains[info.strategy], &v2router.Domain{
+		client.rules.addDomainRule(info.strategy, &v2router.Domain{
 			Type:      v2router.Domain_Domain,
 			Value:     strings.ToLower(info.code),
 			Attribute: nil,
@@ -380,7 +288,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 
 	keywordInfo := loadCode(cfg, "keyword:")
 	for _, info := range keywordInfo {
-		client.domains[info.strategy] = append(client.domains[info.strategy], &v2router.Domain{
+		client.rules.addDomainRule(info.strategy, &v2router.Domain{
 			Type:      v2router.Domain_Plain,
 			Value:     strings.ToLower(info.code),
 			Attribute: nil,
@@ -392,7 +300,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 		if _, err := regexp.Compile(info.code); err != nil {
 			return nil, common.NewError("invalid regular expression: " + info.code).Base(err)
 		}
-		client.domains[info.strategy] = append(client.domains[info.strategy], &v2router.Domain{
+		client.rules.addDomainRule(info.strategy, &v2router.Domain{
 			Type:      v2router.Domain_Regex,
 			Value:     info.code,
 			Attribute: nil,
@@ -405,7 +313,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 		if _, err := regexp.Compile(info.code); err != nil {
 			return nil, common.NewError("invalid regular expression: " + info.code).Base(err)
 		}
-		client.domains[info.strategy] = append(client.domains[info.strategy], &v2router.Domain{
+		client.rules.addDomainRule(info.strategy, &v2router.Domain{
 			Type:      v2router.Domain_Regex,
 			Value:     info.code,
 			Attribute: nil,
@@ -414,7 +322,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 
 	fullInfo := loadCode(cfg, "full:")
 	for _, info := range fullInfo {
-		client.domains[info.strategy] = append(client.domains[info.strategy], &v2router.Domain{
+		client.rules.addDomainRule(info.strategy, &v2router.Domain{
 			Type:      v2router.Domain_Full,
 			Value:     strings.ToLower(info.code),
 			Attribute: nil,
@@ -435,7 +343,7 @@ func NewClient(ctx context.Context, underlay tunnel.Client) (*Client, error) {
 		if err != nil {
 			return nil, common.NewError("invalid prefix").Base(err)
 		}
-		client.cidrs[info.strategy] = append(client.cidrs[info.strategy], &v2router.CIDR{
+		client.rules.addCIDRRule(info.strategy, &v2router.CIDR{
 			Ip:     ip,
 			Prefix: uint32(prefix),
 		})
