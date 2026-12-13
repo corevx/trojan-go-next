@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/log"
@@ -13,6 +14,15 @@ import (
 
 type PacketConn struct {
 	tunnel.Conn
+}
+
+// udpPacketPool 复用 UDP 逐包的组装缓冲（头部 ≤ 270B + 最大载荷 8KB）：
+// 高 PPS 场景消除每包一次堆分配。本包内的调用是同步写，用毕即还，无跨
+// goroutine 生命周期问题
+var udpPacketPool = sync.Pool{
+	New: func() interface{} {
+		return make([]byte, MaxPacketSize+300)
+	},
 }
 
 func (c *PacketConn) ReadFrom(payload []byte) (int, net.Addr, error) {
@@ -31,22 +41,25 @@ func (c *PacketConn) WriteTo(payload []byte, addr net.Addr) (int, error) {
 }
 
 func (c *PacketConn) WriteWithMetadata(payload []byte, metadata *tunnel.Metadata) (int, error) {
-	packet := make([]byte, 0, MaxPacketSize)
-	w := bytes.NewBuffer(packet)
-	metadata.Address.WriteTo(w)
+	buf := udpPacketPool.Get().([]byte)[:0]
+	headerBuf := bytes.NewBuffer(buf)
+	metadata.Address.WriteTo(headerBuf)
 
 	length := len(payload)
 	lengthBuf := [2]byte{}
 	crlf := [2]byte{0x0d, 0x0a}
 
 	binary.BigEndian.PutUint16(lengthBuf[:], uint16(length))
-	w.Write(lengthBuf[:])
-	w.Write(crlf[:])
-	w.Write(payload)
+	headerBuf.Write(lengthBuf[:])
+	headerBuf.Write(crlf[:])
 
-	_, err := c.Conn.Write(w.Bytes())
+	packet := append(headerBuf.Bytes(), payload...)
+	_, err := c.Conn.Write(packet)
+	udpPacketPool.Put(headerBuf.Bytes()[:0])
 
-	log.Debug("udp packet remote", c.RemoteAddr(), "metadata", metadata, "size", length)
+	if log.IsDebugEnabled() {
+		log.Debug("udp packet remote", c.RemoteAddr(), "metadata", metadata, "size", length)
+	}
 	return len(payload), err
 }
 
@@ -77,7 +90,9 @@ func (c *PacketConn) ReadWithMetadata(payload []byte) (int, *tunnel.Metadata, er
 		return 0, nil, common.NewError("failed to read payload")
 	}
 
-	log.Debug("udp packet from", c.RemoteAddr(), "metadata", addr.String(), "size", length)
+	if log.IsDebugEnabled() {
+		log.Debug("udp packet from", c.RemoteAddr(), "metadata", addr.String(), "size", length)
+	}
 	return length, &tunnel.Metadata{
 		Address: addr,
 	}, nil

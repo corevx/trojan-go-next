@@ -3,6 +3,7 @@ package log
 import (
 	"io"
 	"os"
+	"sync/atomic"
 )
 
 // LogLevel how much log to dump
@@ -115,7 +116,27 @@ func Fatalf(format string, v ...interface{}) {
 	logger.Fatalf(format, v...)
 }
 
+// currentLogLevel 镜像最近一次 SetLogLevel 的电平（原子）：UDP 逐包等
+// 热路径先判级再格式化，避免 debug 关闭时无效的装箱与 RemoteAddr()/
+// String() 调用。默认 WarnLevel——未显式设级（EmptyLogger）时不放行热路径日志
+var currentLogLevel int32 = int32(WarnLevel)
+
+func currentLevel() LogLevel {
+	return LogLevel(atomic.LoadInt32(&currentLogLevel))
+}
+
+// IsDebugEnabled 报告 Debug 级日志是否会被输出（仅 AllLevel 电平放行）
+func IsDebugEnabled() bool {
+	return currentLevel() <= AllLevel
+}
+
+// IsTraceEnabled 报告 Trace 级日志是否会被输出（仅 AllLevel 电平放行）
+func IsTraceEnabled() bool {
+	return currentLevel() <= AllLevel
+}
+
 func SetLogLevel(level LogLevel) {
+	atomic.StoreInt32(&currentLogLevel, int32(level))
 	logger.SetLogLevel(level)
 }
 

@@ -113,9 +113,10 @@ func (s *Server) associate(conn net.Conn, addr *tunnel.Address) error {
 
 func (s *Server) packetDispatchLoop() {
 	for {
-		buf := make([]byte, MaxPacketSize)
+		buf := udpBufPool.Get().([]byte)
 		n, src, err := s.listenPacketConn.ReadFrom(buf)
 		if err != nil {
+			udpBufPool.Put(buf)
 			select {
 			case <-s.ctx.Done():
 				log.Debug("exiting")
@@ -124,7 +125,9 @@ func (s *Server) packetDispatchLoop() {
 				continue
 			}
 		}
-		log.Debug("socks recv udp packet from", src)
+		if log.IsDebugEnabled() {
+			log.Debug("socks recv udp packet from", src)
+		}
 		s.mappingLock.RLock()
 		conn, found := s.mapping[src.String()]
 		s.mappingLock.RUnlock()
@@ -143,16 +146,15 @@ func (s *Server) packetDispatchLoop() {
 				for {
 					select {
 					case info := <-conn.output:
-						buf := bytes.NewBuffer(make([]byte, 0, MaxPacketSize))
-						buf.Write([]byte{0, 0, 0}) // RSV, FRAG
-						common.Must(info.metadata.Address.WriteTo(buf))
-						buf.Write(info.payload)
-						_, err := s.listenPacketConn.WriteTo(buf.Bytes(), conn.src)
+						_, err := s.listenPacketConn.WriteTo(info.payload, conn.src)
+						info.putPooled()
 						if err != nil {
 							log.Error("socks failed to respond packet to", src)
 							return
 						}
-						log.Debug("socks respond udp packet to", src, "metadata", info.metadata)
+						if log.IsDebugEnabled() {
+							log.Debug("socks respond udp packet to", src, "metadata", info.metadata)
+						}
 					case <-time.After(time.Second * 5):
 						log.Info("socks udp session timeout, closed")
 						s.mappingLock.Lock()
@@ -177,18 +179,23 @@ func (s *Server) packetDispatchLoop() {
 		address := new(tunnel.Address)
 		if err := address.ReadFrom(r); err != nil {
 			log.Error(common.NewError("socks failed to parse incoming packet").Base(err))
+			udpBufPool.Put(buf)
 			continue
 		}
-		payload := make([]byte, MaxPacketSize)
-		length, _ := r.Read(payload)
-		select {
-		case conn.input <- &packetInfo{
+		// 零拷贝：payload 直接切片自池化缓冲，消费方（ReadWithMetadata）
+		// 拷贝后归还整块缓冲
+		payload := r.Bytes()
+		info := &packetInfo{
 			metadata: &tunnel.Metadata{
 				Address: address,
 			},
-			payload: payload[:length],
-		}:
+			payload:   payload,
+			pooledBuf: buf,
+		}
+		select {
+		case conn.input <- info:
 		default:
+			info.putPooled()
 			log.Warn("socks udp queue full")
 		}
 	}

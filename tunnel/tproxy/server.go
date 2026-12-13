@@ -65,14 +65,16 @@ func (s *Server) packetDispatchLoop() {
 		src     *net.UDPAddr
 		dst     *net.UDPAddr
 		payload []byte
+		fullBuf []byte // payload 所属的池化缓冲整体，所有权随 packetInfo 移交
 	}
 	packetQueue := make(chan *tproxyPacketInfo, 1024)
 
 	go func() {
 		for {
-			buf := make([]byte, MaxPacketSize)
+			buf := udpBufPool.Get().([]byte)
 			n, src, dst, err := ReadFromUDP(s.udpListener, buf)
 			if err != nil {
+				udpBufPool.Put(buf)
 				select {
 				case <-s.ctx.Done():
 				default:
@@ -81,11 +83,14 @@ func (s *Server) packetDispatchLoop() {
 				s.Close()
 				return
 			}
-			log.Debug("udp packet from", src, "metadata", dst, "size", n)
+			if log.IsDebugEnabled() {
+				log.Debug("udp packet from", src, "metadata", dst, "size", n)
+			}
 			packetQueue <- &tproxyPacketInfo{
 				src:     src,
 				dst:     dst,
 				payload: buf[:n],
+				fullBuf: buf,
 			}
 		}
 	}()
@@ -145,11 +150,14 @@ func (s *Server) packetDispatchLoop() {
 							return
 						}
 						n, err := back.Write(info.payload)
+						info.putPooled()
 						if err != nil {
 							log.Error(common.NewError("tproxy udp write error").Base(err))
 							return
 						}
-						log.Debug("recv packet, send back to", conn.src, "payload", len(info.payload), "sent", n)
+						if log.IsDebugEnabled() {
+							log.Debug("recv packet, send back to", conn.src, "payload", len(info.payload), "sent", n)
+						}
 						back.Close()
 					case <-s.ctx.Done():
 						log.Debug("exiting")
@@ -169,14 +177,18 @@ func (s *Server) packetDispatchLoop() {
 			metadata: &tunnel.Metadata{
 				Address: tunnel.NewAddressFromHostPort("udp", info.dst.IP.String(), info.dst.Port),
 			},
-			payload: info.payload,
+			payload:   info.payload,
+			pooledBuf: info.fullBuf,
 		}
 
 		select {
 		case conn.input <- newInfo:
-			log.Debug("tproxy packet sent with metadata", newInfo.metadata, "size", len(info.payload))
+			if log.IsDebugEnabled() {
+				log.Debug("tproxy packet sent with metadata", newInfo.metadata, "size", len(info.payload))
+			}
 		default:
 			// if we got too many packets, simply drop it
+			newInfo.putPooled()
 			log.Warn("tproxy udp relay queue full!")
 		}
 	}

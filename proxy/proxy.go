@@ -27,6 +27,14 @@ var bufPool = sync.Pool{
 	},
 }
 
+// connBufPool 连接双向转发的 32KB 缓冲池：消除 io.Copy 默认的每方向
+// 一次性缓冲分配，高并发连接数下显著降低 GC 压力
+var connBufPool = sync.Pool{
+	New: func() interface{} {
+		return make([]byte, 32*1024)
+	},
+}
+
 const Name = "PROXY"
 
 const (
@@ -89,7 +97,9 @@ func (p *Proxy) relayConnLoop() {
 					defer outbound.Close()
 					errChan := make(chan error, 2)
 					copyConn := func(a, b net.Conn) {
-						_, err := io.Copy(a, b)
+						buf := connBufPool.Get().([]byte)
+						_, err := io.CopyBuffer(a, b, buf)
+						connBufPool.Put(buf)
 						errChan <- err
 					}
 					go copyConn(inbound, outbound)
