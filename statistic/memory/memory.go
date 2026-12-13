@@ -29,9 +29,10 @@ type User struct {
 	recvSpeed uint64
 
 	hash        string
-	ipTable     sync.Map
+	ipTable     sync.Map // ip -> *int32，该 IP 的活跃连接引用计数
+	ipMu        sync.Mutex // 保护 ipTable 写入与配额判定的原子性
 	ipNum       int32
-	maxIPNum    int
+	maxIPNum    int32
 	limiterLock sync.RWMutex
 	sendLimiter *rate.Limiter
 	recvLimiter *rate.Limiter
@@ -50,29 +51,42 @@ func (u *User) Close() error {
 	return nil
 }
 
+// AddIP 按「每 IP 引用计数」占用配额：同一 IP 的第 2..N 条并发连接只递增
+// 引用计数，不重复占名额。仅当该 IP 首次出现（计数 0 -> 1）时检查并占用
+// maxIPNum 名额，避免同名 IP 并发连接因互相覆盖表项而绕开配额
 func (u *User) AddIP(ip string) bool {
-	if u.maxIPNum <= 0 {
+	limit := atomic.LoadInt32(&u.maxIPNum)
+	if limit <= 0 {
 		return true
 	}
-	_, found := u.ipTable.Load(ip)
-	if found {
+	u.ipMu.Lock()
+	defer u.ipMu.Unlock()
+	if cnt, found := u.ipTable.Load(ip); found {
+		atomic.AddInt32(cnt.(*int32), 1)
 		return true
 	}
-	if int(u.ipNum)+1 > u.maxIPNum {
+	if int(atomic.LoadInt32(&u.ipNum))+1 > int(limit) {
 		return false
 	}
-	u.ipTable.Store(ip, true)
+	u.ipTable.Store(ip, new(int32))
 	atomic.AddInt32(&u.ipNum, 1)
 	return true
 }
 
+// DelIP 递减该 IP 的引用计数，仅当计数归 0（该 IP 最后一条连接关闭）时
+// 才删除表项并释放配额名额，防止存活连接脱离配额约束
 func (u *User) DelIP(ip string) bool {
-	if u.maxIPNum <= 0 {
+	if atomic.LoadInt32(&u.maxIPNum) <= 0 {
 		return true
 	}
-	_, found := u.ipTable.Load(ip)
+	u.ipMu.Lock()
+	defer u.ipMu.Unlock()
+	cnt, found := u.ipTable.Load(ip)
 	if !found {
 		return false
+	}
+	if atomic.AddInt32(cnt.(*int32), -1) > 0 {
+		return true
 	}
 	u.ipTable.Delete(ip)
 	atomic.AddInt32(&u.ipNum, -1)
@@ -80,15 +94,15 @@ func (u *User) DelIP(ip string) bool {
 }
 
 func (u *User) GetIP() int {
-	return int(u.ipNum)
+	return int(atomic.LoadInt32(&u.ipNum))
 }
 
 func (u *User) SetIPLimit(n int) {
-	u.maxIPNum = n
+	atomic.StoreInt32(&u.maxIPNum, int32(n))
 }
 
 func (u *User) GetIPLimit() int {
-	return u.maxIPNum
+	return int(atomic.LoadInt32(&u.maxIPNum))
 }
 
 func (u *User) AddTraffic(sent, recv int) {
