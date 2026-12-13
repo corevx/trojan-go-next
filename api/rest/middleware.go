@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
@@ -17,7 +18,8 @@ func authMiddleware(apiKey string) func(http.Handler) http.Handler {
 				return
 			}
 			key := r.Header.Get("X-API-Key")
-			if key != apiKey {
+			// 常量时间比较，防逐字节计时侧信道枚举 API key
+			if subtle.ConstantTimeCompare([]byte(key), []byte(apiKey)) != 1 {
 				w.WriteHeader(http.StatusUnauthorized)
 				w.Write([]byte(`{"error":"unauthorized"}`))
 				return

@@ -81,6 +81,10 @@ func (c *OutboundConn) Write(p []byte) (int, error) {
 		return 0, common.NewError("trojan failed to flush header with payload").Base(err)
 	}
 	if written {
+		// 首包随头部一并写出：补记流量统计（原实现漏掉首包字节数，
+		// 导致每连接少计一个应用层写入）
+		c.user.AddTraffic(len(p), 0)
+		atomic.AddUint64(&c.sent, uint64(len(p)))
 		return len(p), nil
 	}
 	n, err := c.Conn.Write(p)

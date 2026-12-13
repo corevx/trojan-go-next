@@ -9,8 +9,10 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/config"
@@ -24,6 +26,28 @@ import (
 // sessionCacheSize 客户端会话缓存容量：256 足够覆盖常见并发连接规模，
 // LRU 淘汰保证内存有上界。
 const sessionCacheSize = 256
+
+// clientHandshakeTimeout 客户端 TLS 握手超时：异常/恶意服务端不响应握手时
+// 快速失败，避免拨号方 goroutine 无限期挂死（与服务端 handshakeTimeout
+// 区分命名）
+const clientHandshakeTimeout = 10 * time.Second
+
+// handshakeWithTimeout 统一包装两类 TLS 连接的握手：限时 + 失败时关闭
+// 底层连接（原实现失败路径泄漏底层 socket）
+func handshakeWithTimeout(conn net.Conn, handshake func() error) error {
+	if err := conn.SetDeadline(time.Now().Add(clientHandshakeTimeout)); err != nil {
+		_ = conn.Close()
+		return common.NewError("tls failed to set handshake deadline").Base(err)
+	}
+	err := handshake()
+	if err != nil {
+		_ = conn.Close()
+		return common.NewError("tls failed to handshake with remote server").Base(err)
+	}
+	// 握手成功：协议层自管超时，清除 deadline
+	_ = conn.SetDeadline(time.Time{})
+	return nil
+}
 
 // Client is a tls client
 type Client struct {
@@ -62,8 +86,8 @@ func (c *Client) DialConn(_ *tunnel.Address, overlay tunnel.Tunnel) (tunnel.Conn
 	if c.fingerprint != "" {
 		// utls fingerprint
 		tlsConn := utls.UClient(conn, c.utlsConfig, c.helloID)
-		if err := tlsConn.Handshake(); err != nil {
-			return nil, common.NewError("tls failed to handshake with remote server").Base(err)
+		if err := handshakeWithTimeout(conn, tlsConn.Handshake); err != nil {
+			return nil, err
 		}
 		if c.certPin != "" {
 			if err := verifyCertPin(tlsConn.ConnectionState().PeerCertificates, c.certPin); err != nil {
@@ -77,9 +101,8 @@ func (c *Client) DialConn(_ *tunnel.Address, overlay tunnel.Tunnel) (tunnel.Conn
 	}
 	// golang default tls library
 	tlsConn := tls.Client(conn, c.tlsConfig)
-	err = tlsConn.Handshake()
-	if err != nil {
-		return nil, common.NewError("tls failed to handshake with remote server").Base(err)
+	if err := handshakeWithTimeout(conn, tlsConn.Handshake); err != nil {
+		return nil, err
 	}
 	if c.certPin != "" {
 		if err := verifyCertPin(tlsConn.ConnectionState().PeerCertificates, c.certPin); err != nil {

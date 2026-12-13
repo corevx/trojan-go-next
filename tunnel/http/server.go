@@ -23,6 +23,22 @@ func (c *ConnectConn) Metadata() *tunnel.Metadata {
 	return c.metadata
 }
 
+// prefixConn 把 reqBufReader 中可能预读的流水线尾部缓冲字节先补发出去，
+// 再透传底层连接：CONNECT 隧道丢掉这些字节会卡死流水线化客户端的首包
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
 type OtherConn struct {
 	net.Conn
 	metadata   *tunnel.Metadata // fixed
@@ -86,6 +102,8 @@ func (s *Server) acceptLoop() {
 			req, err := http.ReadRequest(reqBufReader)
 			if err != nil {
 				log.Error(common.NewError("not a valid http request").Base(err))
+				// 解析失败必须关闭连接：goroutine 即将退出，不关则泄漏
+				conn.Close()
 				return
 			}
 
@@ -103,11 +121,24 @@ func (s *Server) acceptLoop() {
 					conn.Close()
 					return
 				}
-				s.connChan <- &ConnectConn{
-					Conn: conn,
+				// 收集 ReadRequest 后 reqBufReader 缓冲中的残留字节
+				//（客户端把隧道首包与 CONNECT 请求一起发出时会被预读进缓冲）
+				var prefix []byte
+				if buffered := reqBufReader.Buffered(); buffered > 0 {
+					prefix = make([]byte, buffered)
+					n, _ := io.ReadFull(reqBufReader, prefix)
+					prefix = prefix[:n]
+				}
+				select {
+				case s.connChan <- &ConnectConn{
+					Conn: &prefixConn{Conn: conn, prefix: prefix},
 					metadata: &tunnel.Metadata{
 						Address: addr,
 					},
+				}:
+				case <-s.ctx.Done():
+					log.Debug("http server closing, discarding conn")
+					conn.Close()
 				}
 			} else { // GET, POST, PUT...
 				defer conn.Close()
@@ -131,7 +162,13 @@ func (s *Server) acceptLoop() {
 						reqReader:  reqReader,
 						respWriter: respWriter,
 					}
-					s.connChan <- newConn // pass this http session connection to proxy.RelayConn
+					select {
+					case s.connChan <- newConn: // pass this http session connection to proxy.RelayConn
+					case <-s.ctx.Done():
+						log.Debug("http server closing, discarding conn")
+						conn.Close()
+						return
+					}
 
 					err = req.Write(reqWriter) // write request to the remote
 					if err != nil {

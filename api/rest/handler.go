@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/p4gefau1t/trojan-go/api"
 	"github.com/p4gefau1t/trojan-go/config"
@@ -16,6 +17,19 @@ import (
 
 const serviceName = "TROJAN_SERVER_REST"
 const clientServiceName = "TROJAN_CLIENT_REST"
+
+// newTimeoutHTTPServer 构造带慢速连接防护超时的 http.Server：不设超时
+// 的 HTTP 服务可被 Slowloris 式慢请求无限期占用连接与 goroutine
+func newTimeoutHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
 
 func init() {
 	api.RegisterHandler(serviceName, runServerRESTAPI)
@@ -225,7 +239,7 @@ func runServerRESTAPI(ctx context.Context, auth statistic.Authenticator) error {
 	handler := rateLimitMiddleware(100)(loggingMiddleware(h.mux))
 	addr := fmt.Sprintf(":%d", cfg.REST.RESTPort)
 	log.WithField("addr", addr).Info("rest api server listening")
-	server := &http.Server{Addr: addr, Handler: handler}
+	server := newTimeoutHTTPServer(addr, handler)
 
 	go func() {
 		<-ctx.Done()
@@ -249,7 +263,7 @@ func runClientRESTAPI(ctx context.Context, auth statistic.Authenticator) error {
 	handler := rateLimitMiddleware(100)(loggingMiddleware(h.mux))
 	addr := fmt.Sprintf(":%d", cfg.REST.RESTPort)
 	log.WithField("addr", addr).Info("rest api client listening")
-	server := &http.Server{Addr: addr, Handler: handler}
+	server := newTimeoutHTTPServer(addr, handler)
 
 	go func() {
 		<-ctx.Done()

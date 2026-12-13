@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/p4gefau1t/trojan-go/config"
 	"github.com/p4gefau1t/trojan-go/log"
@@ -39,7 +40,15 @@ func RunMonitorServer(ctx context.Context) error {
 
 	addr := fmt.Sprintf("%s:%d", cfg.Monitor.MonitorHost, cfg.Monitor.MonitorPort)
 	log.WithField("addr", addr).Info("monitor server listening")
-	server := &http.Server{Addr: addr, Handler: mux}
+	// 慢速连接防护：无超时的 HTTP 服务可被 Slowloris 式慢请求占死
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	go func() {
 		<-ctx.Done()

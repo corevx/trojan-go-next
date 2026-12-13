@@ -40,6 +40,7 @@ func parseTLSVersion(v string) uint16 {
 	case "1.2":
 		return tls.VersionTLS12
 	case "1.1":
+		log.Warn("tls version 1.1 is deprecated (RFC 8996) and will be removed in a future release; migrate to TLS 1.2+ as soon as possible")
 		return tls.VersionTLS11
 	default:
 		log.Warn("unknown tls version " + v + ", defaulting to TLS 1.2")
@@ -237,8 +238,18 @@ func (s *Server) AcceptPacket(tunnel.Tunnel) (tunnel.PacketConn, error) {
 
 func (s *Server) checkKeyPairLoop(checkRate time.Duration, keyPath string, certPath string, password string) {
 	var lastKeyBytes, lastCertBytes []byte
+	// stat 快照：绝大多数检查周期里文件并无变化，先 Stat 比对 size/mtime，
+	// 无变化则跳过整份证书文件的读取与解析；有变化时仍做字节比对兜底
+	// （touch 等只改 mtime 不改内容的场景不触发重载）
+	var lastKeyStat, lastCertStat os.FileInfo
 	ticker := time.NewTicker(checkRate)
 	defer ticker.Stop()
+
+	statUnchanged := func(keyInfo, certInfo os.FileInfo) bool {
+		return lastKeyStat != nil && lastCertStat != nil &&
+			keyInfo.ModTime().Equal(lastKeyStat.ModTime()) && keyInfo.Size() == lastKeyStat.Size() &&
+			certInfo.ModTime().Equal(lastCertStat.ModTime()) && certInfo.Size() == lastCertStat.Size()
+	}
 
 	for {
 		// wait at the top of the loop so that error paths below, which use
@@ -251,6 +262,20 @@ func (s *Server) checkKeyPairLoop(checkRate time.Duration, keyPath string, certP
 		}
 
 		log.Debug("checking cert...")
+		keyInfo, err := os.Stat(keyPath)
+		if err != nil {
+			log.Error(common.NewError("tls failed to check key").Base(err))
+			continue
+		}
+		certInfo, err := os.Stat(certPath)
+		if err != nil {
+			log.Error(common.NewError("tls failed to check cert").Base(err))
+			continue
+		}
+		if statUnchanged(keyInfo, certInfo) {
+			continue
+		}
+
 		keyBytes, err := os.ReadFile(keyPath)
 		if err != nil {
 			log.Error(common.NewError("tls failed to check key").Base(err))
@@ -261,19 +286,26 @@ func (s *Server) checkKeyPairLoop(checkRate time.Duration, keyPath string, certP
 			log.Error(common.NewError("tls failed to check cert").Base(err))
 			continue
 		}
-		if !bytes.Equal(keyBytes, lastKeyBytes) || !bytes.Equal(lastCertBytes, certBytes) {
-			log.Info("new key pair detected")
-			keyPair, err := loadKeyPair(keyPath, certPath, password)
-			if err != nil {
-				log.Error(common.NewError("tls failed to load new key pair").Base(err))
-				continue
-			}
-			s.keyPairLock.Lock()
-			s.keyPair = []tls.Certificate{*keyPair}
-			s.keyPairLock.Unlock()
-			lastKeyBytes = keyBytes
-			lastCertBytes = certBytes
+		if bytes.Equal(keyBytes, lastKeyBytes) && bytes.Equal(lastCertBytes, certBytes) {
+			// mtime/size 变了但内容没变（touch）：仅推进快照，不重载
+			lastKeyStat = keyInfo
+			lastCertStat = certInfo
+			continue
 		}
+
+		log.Info("new key pair detected")
+		keyPair, err := loadKeyPair(keyPath, certPath, password)
+		if err != nil {
+			log.Error(common.NewError("tls failed to load new key pair").Base(err))
+			continue
+		}
+		s.keyPairLock.Lock()
+		s.keyPair = []tls.Certificate{*keyPair}
+		s.keyPairLock.Unlock()
+		lastKeyBytes = keyBytes
+		lastCertBytes = certBytes
+		lastKeyStat = keyInfo
+		lastCertStat = certInfo
 	}
 }
 
