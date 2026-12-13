@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/p4gefau1t/trojan-go/common"
@@ -206,21 +208,90 @@ func (s *Server) relayPlain(a, b net.Conn) {
 	<-errChan
 }
 
+// restrictedTargetError 表示拨号目标命中受限地址段（回环/内网/链路本地等）
+type restrictedTargetError struct {
+	host string
+}
+
+func (e *restrictedTargetError) Error() string {
+	return "restricted target address: " + e.host
+}
+
+// isRestrictedIP 判断目标 IP 是否落入未认证连接不得拨号的地址段：
+// 回环 / RFC1918 与 ULA 私网 / 链路本地（含云元数据 169.254.169.254）/
+// 未指定 / 组播
+func isRestrictedIP(ip net.IP) bool {
+	return ip == nil ||
+		ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+// restrictControl 作为专用 Dialer.Control 在系统解析完成后、建连前校验
+// 目标 IP：域名形式的受限目标（如 localhost）在这里被拦截
+func restrictControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if isRestrictedIP(ip) {
+		return &restrictedTargetError{host: host}
+	}
+	return nil
+}
+
 // dialDest 按 wildcard SNI 策略与 SNI 选择真站目标。三态语义见规格 §4.9：
 // off=恒用配置真站；authed=验签通过且 SNI 无映射时用 SNI:443 自身当真站；
 // all=一律优先 SNI:443。本实现不支持 per-SNI 映射表，authed/all 模式下
 // SNI 即目标。
+//
+// SSRF 防线：SNI 派生目标且连接未通过验签时（wildcard=all 的回退路径），
+// SNI 完全由攻击者控制，目标命中受限地址段（回环/内网/链路本地等）一律
+// 拒绝并回落到配置真站 s.dest；域名形式的目标经专用 Dialer.Control 在
+// 解析后建连前校验（拦 localhost 等解析到回环的域名）。已验签连接的
+// wildcard 拨号不受此限制——持凭证用户本就可经 trojan 隧道访问任意目标，
+// 拦内网只会破坏 wildcard 特性的合理用途。
 func (s *Server) dialDest(serverName string, authenticated bool) (net.Conn, error) {
 	dest := s.dest
+	fromSNI := false
 	if serverName != "" {
 		switch s.wildcard {
 		case wildcardSNIAll:
 			dest = net.JoinHostPort(serverName, "443")
+			fromSNI = true
 		case wildcardSNIAuthed:
 			if authenticated {
 				dest = net.JoinHostPort(serverName, "443")
+				fromSNI = true
 			}
 		}
+	}
+
+	guarded := fromSNI && !authenticated
+	if guarded {
+		if ip := net.ParseIP(serverName); ip != nil && isRestrictedIP(ip) {
+			log.Warn("shadowtls rejected restricted sni target: " + serverName)
+			dest = s.dest
+			guarded = false
+		}
+	}
+
+	if guarded {
+		guardDialer := &net.Dialer{Timeout: destDialTimeout, Control: restrictControl}
+		conn, err := guardDialer.Dial("tcp", dest)
+		if err != nil {
+			var rerr *restrictedTargetError
+			if errors.As(err, &rerr) {
+				log.Warn("shadowtls rejected restricted sni target: " + serverName)
+				return s.dialer.Dial("tcp", s.dest)
+			}
+			return nil, err
+		}
+		return conn, nil
 	}
 	return s.dialer.Dial("tcp", dest)
 }
