@@ -80,6 +80,17 @@ func (c *InboundConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteBuffers 支持向量写：服务端 smux 会话回程帧经此路径走 scatter-gather，
+// 并照常记账。返回底层消费的输入向量字节数
+func (c *InboundConn) WriteBuffers(v [][]byte) (int, error) {
+	n, err := common.WriteBuffers(c.Conn, v)
+	if n > 0 {
+		atomic.AddUint64(&c.sent, uint64(n))
+		c.user.AddTraffic(n, 0)
+	}
+	return n, err
+}
+
 func (c *InboundConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	atomic.AddUint64(&c.recv, uint64(n))

@@ -143,6 +143,15 @@ func NewRewindConn(conn net.Conn) *RewindConn {
 	}
 }
 
+// WriteBuffers 将字节向量聚合写出：目标是 TCP 连接时 net.Buffers 走 writev
+// 系统调用（scatter-gather），避免向量拼接的整块拷贝；其他 Writer 退化为
+// 逐段拷贝写。供隧道层的 WriteBuffers 向量写路径共用
+func WriteBuffers(w io.Writer, v [][]byte) (int, error) {
+	b := net.Buffers(v)
+	n, err := b.WriteTo(w)
+	return int(n), err
+}
+
 type StickyWriter struct {
 	rawWriter   io.Writer
 	writeBuffer []byte
