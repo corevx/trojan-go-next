@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/p4gefau1t/trojan-go/log"
 )
@@ -16,9 +17,18 @@ type RewindReader struct {
 	rewound    bool
 	buffering  bool
 	bufferSize int
+	// fastPath 为 true 时 Read 直接无锁透传 rawReader：嗅探已终结
+	// （StopBuffering 且未回放、回放完毕已清理、或 Release）后置位。
+	// Rewind 会将其复位，重新走加锁回放路径
+	fastPath atomic.Bool
 }
 
 func (r *RewindReader) Read(p []byte) (int, error) {
+	if r.fastPath.Load() {
+		// 稳态快路径：嗅探/回放阶段已终结，缓冲已无用途，
+		// 绕过互斥锁直接透传底层 reader
+		return r.rawReader.Read(p)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -36,13 +46,19 @@ func (r *RewindReader) Read(p []byte) (int, error) {
 		if !r.buffering {
 			r.buf = nil
 			r.bufReadIdx = 0
+			r.fastPath.Store(true)
 		}
 	}
 	n, err := r.rawReader.Read(p)
 	if r.buffering {
-		r.buf = append(r.buf, p[:n]...)
-		if len(r.buf) > r.bufferSize*2 {
-			log.Debug("read too many bytes!")
+		// 硬上限：缓冲超过 bufferSize*32（如 tls 2KB→64KB、trojan 128B→4KB）
+		// 后停止追加，防恶意超大请求把嗅探缓冲撑到不可控。超限部分直接
+		// 透传不进缓冲；已缓冲前缀仍可 Rewind 回放（回放内容截断为前缀）
+		if hardCap := r.bufferSize * 32; len(r.buf)+n <= hardCap {
+			r.buf = append(r.buf, p[:n]...)
+		} else {
+			r.buffering = false
+			log.Debug("rewind buffer hard cap reached, buffering stopped")
 		}
 	}
 	return n, err
@@ -76,6 +92,10 @@ func (r *RewindReader) Rewind() {
 	if r.bufferSize == 0 {
 		panic("no buffer")
 	}
+	// 退出无锁快路径：回放期间 Read 必须重新走加锁路径消费 buf。
+	// tls 回退路径存在「StopBuffering 后 Rewind」的合法顺序，因此
+	// fastPath 只在确认不会回放时置位，这里必须复位
+	r.fastPath.Store(false)
 	r.rewound = true
 	r.bufReadIdx = 0
 	r.mu.Unlock()
@@ -84,6 +104,12 @@ func (r *RewindReader) Rewind() {
 func (r *RewindReader) StopBuffering() {
 	r.mu.Lock()
 	r.buffering = false
+	// 未处于回放状态时，嗅探阶段已彻底终结且缓冲内容不会再增长：
+	// 后续 Read 全部走无锁透传（tls 回退路径的「之后 Rewind」会复位
+	// fastPath 并回放保留的 buf，语义不变）
+	if !r.rewound {
+		r.fastPath.Store(true)
+	}
 	r.mu.Unlock()
 }
 
@@ -100,6 +126,7 @@ func (r *RewindReader) Release() {
 	}
 	r.buf = nil
 	r.bufReadIdx = 0
+	r.fastPath.Store(true)
 	r.mu.Unlock()
 }
 
