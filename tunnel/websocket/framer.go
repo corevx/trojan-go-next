@@ -261,7 +261,6 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 				if n < len(message) {
 					c.pending = message[n:]
 				}
-				messageOp = 0xFF
 				return n, nil
 			}
 

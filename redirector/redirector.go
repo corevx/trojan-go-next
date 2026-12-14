@@ -113,7 +113,7 @@ func isNonNilConn(c net.Conn) bool {
 	}
 	v := reflect.ValueOf(c)
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Map, reflect.Chan, reflect.Slice, reflect.Interface, reflect.Func:
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Slice, reflect.Interface, reflect.Func:
 		return !v.IsNil()
 	default:
 		return true

@@ -227,8 +227,10 @@ func TestIPRefcount(t *testing.T) {
 	_, user := auth.AuthUser("u")
 	user.SetIPLimit(2)
 
-	if !user.AddIP("1.1.1.1") || !user.AddIP("1.1.1.1") || !user.AddIP("1.1.1.1") {
-		t.Fatal("same-ip repeated AddIP must succeed via refcount")
+	for i := 0; i < 3; i++ {
+		if !user.AddIP("1.1.1.1") {
+			t.Fatal("same-ip repeated AddIP must succeed via refcount")
+		}
 	}
 	if user.GetIP() != 1 {
 		t.Fatalf("same-ip connections must occupy 1 slot, got %d", user.GetIP())

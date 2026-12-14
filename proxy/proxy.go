@@ -23,7 +23,8 @@ var activeConns = metric.RegisterGauge("trojan_active_connections", "Number of c
 
 var bufPool = sync.Pool{
 	New: func() interface{} {
-		return make([]byte, MaxPacketSize)
+		buf := make([]byte, MaxPacketSize)
+		return &buf // 存指针避免 sync.Pool 的 SA6002 切片接口装箱分配
 	},
 }
 
@@ -31,7 +32,8 @@ var bufPool = sync.Pool{
 // 一次性缓冲分配，高并发连接数下显著降低 GC 压力
 var connBufPool = sync.Pool{
 	New: func() interface{} {
-		return make([]byte, 32*1024)
+		buf := make([]byte, 32*1024)
+		return &buf // 存指针避免 sync.Pool 的 SA6002 切片接口装箱分配
 	},
 }
 
@@ -97,9 +99,9 @@ func (p *Proxy) relayConnLoop() {
 					defer outbound.Close()
 					errChan := make(chan error, 2)
 					copyConn := func(a, b net.Conn) {
-						buf := connBufPool.Get().([]byte)
-						_, err := io.CopyBuffer(a, b, buf)
-						connBufPool.Put(buf)
+						bufp := connBufPool.Get().(*[]byte)
+						_, err := io.CopyBuffer(a, b, *bufp)
+						connBufPool.Put(bufp)
 						errChan <- err
 					}
 					go copyConn(inbound, outbound)
@@ -146,20 +148,20 @@ func (p *Proxy) relayPacketLoop() {
 					errChan := make(chan error, 2)
 					copyPacket := func(a, b tunnel.PacketConn) {
 						for {
-							buf := bufPool.Get().([]byte)
-							n, metadata, err := a.ReadWithMetadata(buf)
+							bufp := bufPool.Get().(*[]byte)
+							n, metadata, err := a.ReadWithMetadata(*bufp)
 							if err != nil {
-								bufPool.Put(buf)
+								bufPool.Put(bufp)
 								errChan <- err
 								return
 							}
 							if n == 0 {
-								bufPool.Put(buf)
+								bufPool.Put(bufp)
 								errChan <- nil
 								return
 							}
-							_, err = b.WriteWithMetadata(buf[:n], metadata)
-							bufPool.Put(buf)
+							_, err = b.WriteWithMetadata((*bufp)[:n], metadata)
+							bufPool.Put(bufp)
 							if err != nil {
 								errChan <- err
 								return
