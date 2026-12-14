@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/shadowsocks/go-shadowsocks2/core"
@@ -15,9 +16,14 @@ import (
 	"github.com/p4gefau1t/trojan-go/tunnel"
 )
 
-// probeTimeout 单条连接解密试探阶段的读超时：静默/慢速连接到期被强断，
-// 防止 per-conn goroutine 无限期挂死。包级变量便于测试注入短超时。
-var probeTimeout = 30 * time.Second
+// probeTimeoutNanos 单条连接解密试探阶段的读超时（原子 nanos：handleConn
+// goroutine 并发读取，普通包级变量存在 data race；可注入便于测试用短超时）。
+// 静默/慢速连接到期被强断（走回落），防止 per-conn goroutine 无限期挂死。
+var probeTimeoutNanos atomic.Int64
+
+func init() {
+	probeTimeoutNanos.Store(int64(30 * time.Second))
+}
 
 type Server struct {
 	core.Cipher
@@ -60,7 +66,7 @@ func (s *Server) handleConn(conn tunnel.Conn) {
 	rewindConn.SetBufferSize(1024)
 	defer rewindConn.StopBuffering()
 
-	if err := conn.SetReadDeadline(time.Now().Add(probeTimeout)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(time.Duration(probeTimeoutNanos.Load()))); err != nil {
 		conn.Close()
 		return
 	}

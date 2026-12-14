@@ -5,30 +5,42 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/log"
 )
 
-// 回落路径的防护参数。包级变量便于测试注入短超时/小并发上限。
+// 回落路径的防护参数。以原子 nanos 存放：service goroutine 会并发读取，
+// 普通包级变量存在 data race；包级可写便于测试注入短超时/小并发上限。
 var (
-	// defaultDialTimeout 回落拨号超时：目标端口不可达时快速失败，
+	// defaultDialTimeoutNanos 回落拨号超时：目标端口不可达时快速失败，
 	// 不让探测连接无限期挂在拨号阶段
-	defaultDialTimeout = 10 * time.Second
-	// idleTimeout 回落转发的滚动空闲超时：任一方向超过该时长无流量即断开，
-	// 防止半开连接永久占用 FD 与 goroutine。取值须大于常见 HTTP keep-alive
-	// 空闲上限（nginx 默认 75s），避免误杀正常空闲连接
-	idleTimeout = 120 * time.Second
+	defaultDialTimeoutNanos atomic.Int64
+	// idleTimeoutNanos 回落转发的滚动空闲超时：任一方向超过该时长无流量
+	// 即断开，防止半开连接永久占用 FD 与 goroutine。取值须大于常见 HTTP
+	// keep-alive 空闲上限（nginx 默认 75s），避免误杀正常空闲连接
+	idleTimeoutNanos atomic.Int64
 	// maxConcurrentRedirections 回落并发上限：超限的探测连接直接关闭，
 	// 防止探测洪水耗尽 FD 与后台连接
 	maxConcurrentRedirections = 256
 )
 
+func init() {
+	defaultDialTimeoutNanos.Store(int64(10 * time.Second))
+	idleTimeoutNanos.Store(int64(120 * time.Second))
+}
+
+// idleTimeout 回落空闲超时，测试可注入覆盖
+func idleTimeout() time.Duration {
+	return time.Duration(idleTimeoutNanos.Load())
+}
+
 type Dial func(net.Addr) (net.Conn, error)
 
 func defaultDial(addr net.Addr) (net.Conn, error) {
-	d := net.Dialer{Timeout: defaultDialTimeout}
+	d := net.Dialer{Timeout: time.Duration(defaultDialTimeoutNanos.Load())}
 	return d.Dial("tcp", addr.String())
 }
 
@@ -39,12 +51,12 @@ type idleTimeoutConn struct {
 }
 
 func (c *idleTimeoutConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(time.Now().Add(idleTimeout))
+	_ = c.Conn.SetReadDeadline(time.Now().Add(idleTimeout()))
 	return c.Conn.Read(p)
 }
 
 func (c *idleTimeoutConn) Write(p []byte) (int, error) {
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(idleTimeout))
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(idleTimeout()))
 	return c.Conn.Write(p)
 }
 

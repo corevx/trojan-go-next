@@ -15,9 +15,9 @@ import (
 
 // 静默半开连接必须在空闲超时后被回收；有流量的连接不受影响
 func TestRedirectorIdleTimeout(t *testing.T) {
-	oldIdle := idleTimeout
-	idleTimeout = 400 * time.Millisecond
-	defer func() { idleTimeout = oldIdle }()
+	oldIdle := idleTimeoutNanos.Load()
+	idleTimeoutNanos.Store(int64(400 * time.Millisecond))
+	defer idleTimeoutNanos.Store(oldIdle)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -113,9 +113,9 @@ func TestShadowsocksSilentConnDoesNotBlock(t *testing.T) {
 
 // 探测超时必须解除 handleConn 的阻塞（超时后走回落路径而非永久等待）
 func TestShadowsocksSilentConnProbeTimeout(t *testing.T) {
-	old := probeTimeout
-	probeTimeout = 150 * time.Millisecond
-	defer func() { probeTimeout = old }()
+	old := probeTimeoutNanos.Load()
+	probeTimeoutNanos.Store(int64(150 * time.Millisecond))
+	defer probeTimeoutNanos.Store(old)
 
 	// 构造最小 Server：回落目标指向本地 raw dest
 	destAddr, _, _ := startRawDest(t)
