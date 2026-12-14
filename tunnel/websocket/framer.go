@@ -231,9 +231,11 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 				return 0, common.NewError("websocket unexpected new data frame during fragmented message")
 			}
 			if h.fin {
-				// 常规单帧：直接读入调用方缓冲，零拷贝
-				_, err := c.readFramePayload(p, h, 0)
-				return int(h.length), err
+				// 常规单帧：直接读入调用方缓冲，零拷贝。返回值必须是
+				// 实际交付的字节数（p 小于帧长时剩余进入 pending，
+				// 谎报 h.length 会让 io.ReadFull 错误推进、流错位）
+				n, err := c.readFramePayload(p, h, 0)
+				return n, err
 			}
 			// 分片首帧：进入聚合
 			messageOp = h.opcode
@@ -251,7 +253,7 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 			}
 			start := len(message)
 			message = append(message, make([]byte, h.length)...)
-			if _, err := c.readFramePayload(message[start:], h, start); err != nil {
+			if _, err := c.readFramePayload(message[start:], h, 0); err != nil {
 				return 0, err
 			}
 			if h.fin {
@@ -270,8 +272,9 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 }
 
 // readFramePayload 读入一帧 payload 并按需解掩码（masked 来自帧头 MASK 位，
-// 与本地角色无关）；msgPos 为本帧在整条消息中的偏移（掩码相位）
-func (c *wsFrameConn) readFramePayload(p []byte, h wsFrameHeader, msgPos int) (int, error) {
+// 与本地角色无关）；maskPos 为掩码相位（RFC 6455 §5.3：掩码按帧生效，
+// 每帧 payload 从相位 0 重新开始）
+func (c *wsFrameConn) readFramePayload(p []byte, h wsFrameHeader, maskPos int) (int, error) {
 	if int64(len(p)) < h.length {
 		// 调用方缓冲不足：读入临时缓冲（后续经 pending 交付）
 		buf := make([]byte, h.length)
@@ -279,7 +282,7 @@ func (c *wsFrameConn) readFramePayload(p []byte, h wsFrameHeader, msgPos int) (i
 			return 0, err
 		}
 		if h.masked {
-			maskXOR(buf, h.maskKey, msgPos)
+			maskXOR(buf, h.maskKey, maskPos)
 		}
 		n := copy(p, buf)
 		c.pending = buf[n:]
@@ -289,7 +292,7 @@ func (c *wsFrameConn) readFramePayload(p []byte, h wsFrameHeader, msgPos int) (i
 		return 0, err
 	}
 	if h.masked {
-		maskXOR(p[:h.length], h.maskKey, msgPos)
+		maskXOR(p[:h.length], h.maskKey, maskPos)
 	}
 	return int(h.length), nil
 }
