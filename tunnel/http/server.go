@@ -122,7 +122,7 @@ func (s *Server) acceptLoop() {
 					return
 				}
 				// 收集 ReadRequest 后 reqBufReader 缓冲中的残留字节
-				//（客户端把隧道首包与 CONNECT 请求一起发出时会被预读进缓冲）
+				// （客户端把隧道首包与 CONNECT 请求一起发出时会被预读进缓冲）
 				var prefix []byte
 				if buffered := reqBufReader.Buffered(); buffered > 0 {
 					prefix = make([]byte, buffered)

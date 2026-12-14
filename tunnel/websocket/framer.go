@@ -442,6 +442,7 @@ func clientHandshake(conn net.Conn, hostname, path string) (*wsFrameConn, error)
 
 	// 读响应：bufio 可能预读流式帧数据，经 prefixConn 补回
 	br := bufio.NewReader(conn)
+	//nolint:bodyclose // 101 Switching Protocols 的 body 就是连接本身，随 wsFrameConn 生命周期关闭
 	resp, err := http.ReadResponse(br, &http.Request{Method: "GET"})
 	if err != nil {
 		return nil, common.NewError("websocket failed to read handshake response").Base(err)

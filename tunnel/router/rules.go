@@ -9,11 +9,10 @@ import (
 	"sync"
 	"time"
 
-	v2router "github.com/v2fly/v2ray-core/v4/app/router"
-
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/log"
 	"github.com/p4gefau1t/trojan-go/tunnel"
+	v2router "github.com/v2fly/v2ray-core/v4/app/router"
 )
 
 // ---------------------------------------------------------------------------

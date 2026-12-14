@@ -31,7 +31,7 @@ func TestWSConcurrentEcho(t *testing.T) {
 				i := bytes.Index([]byte(req), []byte("Sec-WebSocket-Key: "))
 				key := req[i+len("Sec-WebSocket-Key: "):]
 				key = key[:strings.IndexByte(key, 13)]
-				resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + computeAcceptKey(string(key)) + "\r\n\r\n"
+				resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + computeAcceptKey(key) + "\r\n\r\n"
 				if _, err := c.Write([]byte(resp)); err != nil {
 					c.Close()
 					return

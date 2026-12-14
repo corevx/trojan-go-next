@@ -69,10 +69,15 @@ func (c *PacketConn) Close() error {
 // 客户端），调用方可能在写完成前复用/归还 p，因此这里立即拷入池化缓冲
 func (c *PacketConn) WriteWithMetadata(p []byte, m *tunnel.Metadata) (int, error) {
 	buf := *(udpBufPool.Get().(*[]byte))
-	out := append(buf[:0], 0, 0, 0) // RSV, FRAG
-	header := bytes.NewBuffer(out)
-	m.Address.WriteTo(header)
-	payload := append(header.Bytes(), p...)
+	// 地址序列化先落在栈上临时缓冲，避免 appendAssign 的跨变量追加告警
+	var addrScratch [300]byte
+	ab := bytes.NewBuffer(addrScratch[:0])
+	m.Address.WriteTo(ab)
+
+	payload := buf[:0]
+	payload = append(payload, 0, 0, 0) // RSV, FRAG
+	payload = append(payload, ab.Bytes()...)
+	payload = append(payload, p...)
 
 	select {
 	case c.output <- &packetInfo{

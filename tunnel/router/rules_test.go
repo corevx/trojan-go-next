@@ -6,9 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	v2router "github.com/v2fly/v2ray-core/v4/app/router"
-
 	"github.com/p4gefau1t/trojan-go/tunnel"
+	v2router "github.com/v2fly/v2ray-core/v4/app/router"
 )
 
 // 域名 Trie 语义与旧 HasSuffix+标签边界判定对齐

@@ -29,7 +29,7 @@ type User struct {
 	recvSpeed uint64
 
 	hash        string
-	ipTable     sync.Map // ip -> *int32，该 IP 的活跃连接引用计数
+	ipTable     sync.Map   // ip -> *int32，该 IP 的活跃连接引用计数
 	ipMu        sync.Mutex // 保护 ipTable 写入与配额判定的原子性
 	ipNum       int32
 	maxIPNum    int32

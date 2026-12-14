@@ -143,7 +143,7 @@ func BenchmarkRewindReadLockedPath(b *testing.B) {
 		r := &RewindReader{rawReader: bytes.NewReader(payload)}
 		r.SetBufferSize(64)
 		// buffering 保持开启且从未 StopBuffering：全程走加锁路径
-		//（硬上限 2KB 后停止追加，不影响锁路径）
+		// （硬上限 2KB 后停止追加，不影响锁路径）
 		b.StartTimer()
 		for {
 			if _, err := r.Read(buf); err != nil {

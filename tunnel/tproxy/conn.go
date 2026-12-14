@@ -71,7 +71,8 @@ func (c *PacketConn) Close() error {
 // 原始目的地），调用方可能在写完成前复用/归还 p，因此这里立即拷入池化缓冲
 func (c *PacketConn) WriteWithMetadata(p []byte, m *tunnel.Metadata) (int, error) {
 	buf := *(udpBufPool.Get().(*[]byte))
-	payload := append(buf[:0], p...)
+	payload := buf[:0]
+	payload = append(payload, p...)
 
 	select {
 	case c.output <- &packetInfo{
