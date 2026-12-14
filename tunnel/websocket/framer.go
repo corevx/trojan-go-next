@@ -122,6 +122,10 @@ func (c *wsFrameConn) readMessageHeader() (wsFrameHeader, error) {
 	h.fin = header[0]&0x80 != 0
 	h.opcode = header[0] & 0x0F
 	h.masked = header[1]&0x80 != 0
+	// RSV 位必须为 0（未协商任何扩展，RFC6455 §5.2）；非零即协议违规
+	if header[0]&0x70 != 0 {
+		return h, common.NewError("websocket reserved bits set")
+	}
 	h.length = int64(header[1] & 0x7F)
 	switch h.length {
 	case 126:
@@ -161,11 +165,9 @@ func (c *wsFrameConn) writeControlFrameLocked(opcode byte, payload []byte) error
 	var header [2]byte
 	header[0] = 0x80 | opcode // FIN + opcode
 	if c.isClient {
-		header[1] = 0x80 | byte(len(payload))
 		key := c.nextMaskKey()
-		copy(header[2:], key[:])
-		var headerBuf [8]byte
-		copy(headerBuf[:2], header[:])
+		var headerBuf [6]byte
+		headerBuf[0], headerBuf[1] = header[0], 0x80|byte(len(payload))
 		copy(headerBuf[2:6], key[:])
 		masked := append([]byte(nil), payload...)
 		maskXOR(masked, key, 0)
@@ -209,6 +211,11 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 
 		switch h.opcode {
 		case opPing, opPong, opClose:
+			// 控制帧 payload 必须 ≤ 125（RFC6455 §5.5），防恶意声明大
+			// 分配；控制帧也不允许分片
+			if h.length > 125 {
+				return 0, common.NewError("websocket control frame too large")
+			}
 			payload := make([]byte, h.length)
 			if _, err := io.ReadFull(c.reader, payload); err != nil {
 				return 0, err
