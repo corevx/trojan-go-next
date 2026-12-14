@@ -126,6 +126,7 @@ Context-based dependency injection (`config/config.go`). Each package registers 
 
 | Version | Date | Changes |
 |---------|------|---------|
+| v1.5.0 | 2026-12-14 | perf+fix: 性能与安全包（PLAN Phase 1-3）——Phase1 安全止血（trojan 鉴权配额泄漏/握手超时/分片误判、memory IP 引用计数、shadowtls SSRF 防线、shadowsocks 异步化、redirector 超时与并发上限、句柄泄漏与 API 加固）；Phase2 热路径提速（mux/trojan/transport WriteBuffers 向量写、RewindReader 无锁快路径、UDP 缓冲池化、shadowtls 读帧复用）；Phase3 深化（router 规则预编译+DNS 缓存、websocket 自研 RFC6455 编解码）；lint 基线 100→99 |
 | v1.0.2 | 2026-06-30 | ci: 修复 dependabot auto-merge major 误报；升级 GitHub Actions（checkout/setup-go v6、action-gh-release v3）；合并依赖更新 PR #1/#2/#3/#9 |
 | v1.0.1 | 2026-06-08 | fix: TLS 证书加载错误信息补全（上游 #513）；smux stickyConn 非阻塞防死锁；x509.DecryptPEMBlock 废弃警告 |
 | v1.0.0 | - | 初始发布版本 |
