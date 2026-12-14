@@ -25,7 +25,8 @@ func (c *Conn) Metadata() *tunnel.Metadata {
 // 归属，消费方用毕归还，避免高 PPS 下的逐包堆分配
 var udpBufPool = sync.Pool{
 	New: func() interface{} {
-		return make([]byte, MaxPacketSize+300)
+		buf := make([]byte, MaxPacketSize+300)
+		return &buf // 存指针避免 sync.Pool 的 SA6002 切片接口装箱分配
 	},
 }
 
@@ -38,7 +39,8 @@ type packetInfo struct {
 // putPooled 归还 packetInfo 携带的池化缓冲（幂等：pooledBuf 置空）
 func (i *packetInfo) putPooled() {
 	if i.pooledBuf != nil {
-		udpBufPool.Put(i.pooledBuf[:cap(i.pooledBuf)])
+		pooled := i.pooledBuf[:cap(i.pooledBuf)]
+		udpBufPool.Put(&pooled)
 		i.pooledBuf = nil
 	}
 }
@@ -68,7 +70,7 @@ func (c *PacketConn) Close() error {
 // WriteWithMetadata 输出方向异步（经 channel 交由 dispatch goroutine 写回
 // 原始目的地），调用方可能在写完成前复用/归还 p，因此这里立即拷入池化缓冲
 func (c *PacketConn) WriteWithMetadata(p []byte, m *tunnel.Metadata) (int, error) {
-	buf := udpBufPool.Get().([]byte)
+	buf := *(udpBufPool.Get().(*[]byte))
 	payload := append(buf[:0], p...)
 
 	select {
@@ -79,7 +81,7 @@ func (c *PacketConn) WriteWithMetadata(p []byte, m *tunnel.Metadata) (int, error
 	}:
 		return len(p), nil
 	case <-c.ctx.Done():
-		udpBufPool.Put(buf)
+		udpBufPool.Put(&buf)
 		return 0, common.NewError("socks packet conn closed")
 	}
 }

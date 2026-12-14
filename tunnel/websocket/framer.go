@@ -447,7 +447,7 @@ func clientHandshake(conn net.Conn, hostname, path string) (*wsFrameConn, error)
 		return nil, common.NewError("websocket handshake accept key mismatch")
 	}
 
-	var underlying net.Conn = conn
+	var underlying = conn
 	if n := br.Buffered(); n > 0 {
 		prefix := make([]byte, n)
 		readN, _ := io.ReadFull(br, prefix)

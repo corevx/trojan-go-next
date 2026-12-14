@@ -266,10 +266,10 @@ func TestDispatchChannelFullClosesConn(t *testing.T) {
 
 	// 容量为 0 的 channel：任何分发都应走 default 分支并关闭连接
 	s := &Server{
-		connChan:    make(chan tunnel.Conn, 0),
-		muxChan:     make(chan tunnel.Conn, 0),
-		packetChan:  make(chan tunnel.PacketConn, 0),
-		reverseChan: make(chan tunnel.Conn, 0),
+		connChan:    make(chan tunnel.Conn),
+		muxChan:     make(chan tunnel.Conn),
+		packetChan:  make(chan tunnel.PacketConn),
+		reverseChan: make(chan tunnel.Conn),
 	}
 
 	s.dispatchConn(newInbound())

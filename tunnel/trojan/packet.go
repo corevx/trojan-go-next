@@ -21,7 +21,8 @@ type PacketConn struct {
 // goroutine 生命周期问题
 var udpPacketPool = sync.Pool{
 	New: func() interface{} {
-		return make([]byte, MaxPacketSize+300)
+		buf := make([]byte, MaxPacketSize+300)
+		return &buf // 存指针避免 sync.Pool 的 SA6002 切片接口装箱分配
 	},
 }
 
@@ -41,7 +42,7 @@ func (c *PacketConn) WriteTo(payload []byte, addr net.Addr) (int, error) {
 }
 
 func (c *PacketConn) WriteWithMetadata(payload []byte, metadata *tunnel.Metadata) (int, error) {
-	buf := udpPacketPool.Get().([]byte)[:0]
+	buf := (*(udpPacketPool.Get().(*[]byte)))[:0]
 	headerBuf := bytes.NewBuffer(buf)
 	metadata.Address.WriteTo(headerBuf)
 
@@ -55,7 +56,8 @@ func (c *PacketConn) WriteWithMetadata(payload []byte, metadata *tunnel.Metadata
 
 	packet := append(headerBuf.Bytes(), payload...)
 	_, err := c.Conn.Write(packet)
-	udpPacketPool.Put(headerBuf.Bytes()[:0])
+	pooled := headerBuf.Bytes()[:0]
+	udpPacketPool.Put(&pooled)
 
 	if log.IsDebugEnabled() {
 		log.Debug("udp packet remote", c.RemoteAddr(), "metadata", metadata, "size", length)

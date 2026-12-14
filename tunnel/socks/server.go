@@ -113,10 +113,10 @@ func (s *Server) associate(conn net.Conn, addr *tunnel.Address) error {
 
 func (s *Server) packetDispatchLoop() {
 	for {
-		buf := udpBufPool.Get().([]byte)
+		buf := *(udpBufPool.Get().(*[]byte))
 		n, src, err := s.listenPacketConn.ReadFrom(buf)
 		if err != nil {
-			udpBufPool.Put(buf)
+			udpBufPool.Put(&buf)
 			select {
 			case <-s.ctx.Done():
 				log.Debug("exiting")
@@ -179,7 +179,7 @@ func (s *Server) packetDispatchLoop() {
 		address := new(tunnel.Address)
 		if err := address.ReadFrom(r); err != nil {
 			log.Error(common.NewError("socks failed to parse incoming packet").Base(err))
-			udpBufPool.Put(buf)
+			udpBufPool.Put(&buf)
 			continue
 		}
 		// 零拷贝：payload 直接切片自池化缓冲，消费方（ReadWithMetadata）

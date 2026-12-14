@@ -71,7 +71,7 @@ func (s *Server) packetDispatchLoop() {
 
 	go func() {
 		for {
-			buf := udpBufPool.Get().([]byte)
+			buf := *(udpBufPool.Get().(*[]byte))
 			n, src, dst, err := ReadFromUDP(s.udpListener, buf)
 			if err != nil {
 				udpBufPool.Put(buf)

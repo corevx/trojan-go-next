@@ -295,11 +295,8 @@ func TestIPConcurrentAddDel(t *testing.T) {
 			<-start
 			for j := 0; j < perG; j++ {
 				ip := "10.0." + strconv.Itoa(id%10) + "." + strconv.Itoa(j%20)
-				for {
-					if user.AddIP(ip) {
-						break
-					}
-					// quota full: retry after releasing one slot
+				// quota full: retry after releasing one slot
+				for !user.AddIP(ip) {
 					user.DelIP(ip)
 				}
 				user.DelIP(ip)
