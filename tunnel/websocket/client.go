@@ -4,8 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"golang.org/x/net/websocket"
-
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/config"
 	"github.com/p4gefau1t/trojan-go/log"
@@ -23,19 +21,13 @@ func (c *Client) DialConn(*tunnel.Address, tunnel.Tunnel) (tunnel.Conn, error) {
 	if err != nil {
 		return nil, common.NewError("websocket cannot dial with underlying client").Base(err)
 	}
-	url := "wss://" + c.hostname + c.path
-	origin := "https://" + c.hostname
-	wsConfig, err := websocket.NewConfig(url, origin)
+	wsConn, err := clientHandshake(conn, c.hostname, c.path)
 	if err != nil {
-		return nil, common.NewError("invalid websocket config").Base(err)
-	}
-	wsConn, err := websocket.NewClient(wsConfig, conn)
-	if err != nil {
+		_ = conn.Close()
 		return nil, common.NewError("websocket failed to handshake with server").Base(err)
 	}
 	return &OutboundConn{
-		Conn:    wsConn,
-		tcpConn: conn,
+		wsFrameConn: wsConn,
 	}, nil
 }
 

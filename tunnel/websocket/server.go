@@ -9,28 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/net/websocket"
-
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/config"
 	"github.com/p4gefau1t/trojan-go/log"
 	"github.com/p4gefau1t/trojan-go/redirector"
 	"github.com/p4gefau1t/trojan-go/tunnel"
 )
-
-// Fake response writer
-// Websocket ServeHTTP method uses Hijack method to get the ReadWriter
-type fakeHTTPResponseWriter struct {
-	http.Hijacker
-	http.ResponseWriter
-
-	ReadWriter *bufio.ReadWriter
-	Conn       net.Conn
-}
-
-func (w *fakeHTTPResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return w.Conn, w.ReadWriter, nil
-}
 
 type Server struct {
 	underlay  tunnel.Server
@@ -49,6 +33,10 @@ func (s *Server) Close() error {
 	return s.underlay.Close()
 }
 
+// AcceptConn 同步完成 WS 握手（原实现经 x/net/websocket 的 ServeHTTP 伪
+// handler + goroutine + 定时器等待，存在 time.After 定时器泄漏；现在
+// 握手在单 goroutine 内联完成，无定时器、无泄漏）。非 WS 流量回落行为
+// 与原实现一致：enabled=false / 非 HTTP / 非 WS / 错误路径 → redirector
 func (s *Server) AcceptConn(tunnel.Tunnel) (tunnel.Conn, error) {
 	conn, err := s.underlay.AcceptConn(&Tunnel{})
 	if err != nil {
@@ -61,11 +49,18 @@ func (s *Server) AcceptConn(tunnel.Tunnel) (tunnel.Conn, error) {
 		})
 		return nil, common.NewError("websocket is disabled. redirecting http request from " + conn.RemoteAddr().String())
 	}
+
+	// 握手限时：畸形/慢速请求到期强断，防接受路径被占死
+	if err := conn.SetDeadline(time.Now().Add(s.timeout)); err != nil {
+		conn.Close()
+		return nil, common.NewError("websocket failed to set handshake deadline").Base(err)
+	}
+
 	rewindConn := common.NewRewindConn(conn)
 	rewindConn.SetBufferSize(512)
 	defer rewindConn.StopBuffering()
-	rw := bufio.NewReadWriter(bufio.NewReader(rewindConn), bufio.NewWriter(rewindConn))
-	req, err := http.ReadRequest(rw.Reader)
+	rw := bufio.NewReader(rewindConn)
+	req, err := http.ReadRequest(rw)
 	if err != nil {
 		log.Debug("invalid http request")
 		rewindConn.Rewind()
@@ -87,69 +82,19 @@ func (s *Server) AcceptConn(tunnel.Tunnel) (tunnel.Conn, error) {
 		return nil, common.NewError("not a valid websocket handshake request: " + conn.RemoteAddr().String()).Base(err)
 	}
 
-	// 缓冲 1：Handler 的发送永不阻塞——即使 AcceptConn 已超时返回，
-	// Handler 也不会卡死在无缓冲发送上，ServeHTTP 得以返回并释放连接
-	handshake := make(chan struct{}, 1)
-
-	url := "wss://" + s.hostname + s.path
-	origin := "https://" + s.hostname
-	wsConfig, err := websocket.NewConfig(url, origin)
+	wsConn, err := serverHandshake(rewindConn, req)
+	// 协议层接管，清除握手限时
+	_ = rewindConn.SetDeadline(time.Time{})
 	if err != nil {
-		return nil, common.NewError("failed to create websocket config").Base(err)
-	}
-	var wsConn *websocket.Conn
-	ctx, cancel := context.WithCancel(s.ctx)
-
-	wsServer := websocket.Server{
-		Config: *wsConfig,
-		Handler: func(conn *websocket.Conn) {
-			wsConn = conn                              // store the websocket after handshaking
-			wsConn.PayloadType = websocket.BinaryFrame // treat it as a binary websocket
-
-			log.Debug("websocket obtained")
-			handshake <- struct{}{}
-			// this function SHOULD NOT return unless the connection is ended
-			// or the websocket will be closed by ServeHTTP method
-			<-ctx.Done()
-			log.Debug("websocket closed")
-		},
-		Handshake: func(wsConfig *websocket.Config, httpRequest *http.Request) error {
-			log.Debug("websocket url", httpRequest.URL, "origin", httpRequest.Header.Get("Origin"))
-			return nil
-		},
-	}
-
-	respWriter := &fakeHTTPResponseWriter{
-		Conn:       conn,
-		ReadWriter: rw,
-	}
-	// ServeHTTP 无论正常完成还是因畸形握手请求静默退出，都立即通知 AcceptConn
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		wsServer.ServeHTTP(respWriter, req)
-	}()
-
-	select {
-	case <-handshake:
-	case <-done:
-	case <-time.After(s.timeout):
-	}
-
-	if wsConn == nil {
-		cancel()
-		// ServeHTTP 可能仍在运行（真超时）或已异常退出，兜底关闭连接防 fd 泄漏
+		// 握手失败（如缺 Sec-WebSocket-Key）：连接已按需回 400，关闭防泄漏
 		rewindConn.Close()
-		return nil, common.NewError("websocket failed to handshake")
+		return nil, common.NewError("websocket failed to handshake: " + conn.RemoteAddr().String()).Base(err)
 	}
 
 	return &InboundConn{
 		OutboundConn: OutboundConn{
-			tcpConn: conn,
-			Conn:    wsConn,
+			wsFrameConn: wsConn,
 		},
-		ctx:    ctx,
-		cancel: cancel,
 	}, nil
 }
 
