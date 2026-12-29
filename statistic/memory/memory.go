@@ -68,7 +68,9 @@ func (u *User) AddIP(ip string) bool {
 	if int(atomic.LoadInt32(&u.ipNum))+1 > int(limit) {
 		return false
 	}
-	u.ipTable.Store(ip, new(int32))
+	cnt := new(int32)
+	*cnt = 1
+	u.ipTable.Store(ip, cnt)
 	atomic.AddInt32(&u.ipNum, 1)
 	return true
 }

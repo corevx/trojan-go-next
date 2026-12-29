@@ -2,13 +2,17 @@ package trojan
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/p4gefau1t/trojan-go/common"
 	"github.com/p4gefau1t/trojan-go/config"
+	"github.com/p4gefau1t/trojan-go/log"
 	"github.com/p4gefau1t/trojan-go/statistic"
 	"github.com/p4gefau1t/trojan-go/statistic/memory"
 	"github.com/p4gefau1t/trojan-go/tunnel"
@@ -307,4 +311,93 @@ func (c *closeFlagConn) Close() error {
 	default:
 	}
 	return nil
+}
+
+type captureLogger struct {
+	log.EmptyLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *captureLogger) record(level string, v ...interface{}) {
+	l.mu.Lock()
+	l.lines = append(l.lines, level+":"+fmt.Sprint(v...))
+	l.mu.Unlock()
+}
+
+func (l *captureLogger) Info(v ...interface{})  { l.record("INFO", v...) }
+func (l *captureLogger) Warn(v ...interface{})  { l.record("WARN", v...) }
+func (l *captureLogger) Error(v ...interface{}) { l.record("ERROR", v...) }
+
+func (l *captureLogger) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.lines))
+	copy(out, l.lines)
+	return out
+}
+
+// TestInboundConnCloseLogTruncatesHash verifies that connection-close INFO logs
+// never leak the full 56B credential hash and instead emit only the 8B prefix.
+func TestInboundConnCloseLogTruncatesHash(t *testing.T) {
+	capLog := &captureLogger{}
+	log.RegisterLogger(capLog)
+	defer log.RegisterLogger(&log.EmptyLogger{})
+
+	fullHash := common.SHA224String("super-secret-password")
+	if len(fullHash) != 56 {
+		t.Fatalf("expected 56B SHA-224 hex hash, got %d", len(fullHash))
+	}
+
+	auth, _ := newAuthWithUser(t, "super-secret-password", 0)
+	client, inbound := newAuthPipe(t, auth)
+
+	errChan := make(chan error, 1)
+	go func() { errChan <- inbound.Auth() }()
+	header := craftTrojanHeader(t, "super-secret-password", Connect, "example.com", 80)
+	if _, err := client.Write(header); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errChan; err != nil {
+		t.Fatalf("auth failed: %v", err)
+	}
+	if err := inbound.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := capLog.snapshot()
+	if len(lines) == 0 {
+		t.Fatal("expected INFO log on InboundConn.Close")
+	}
+	wantPrefix := "user=" + fullHash[:8]
+	foundPrefix := false
+	for _, line := range lines {
+		if strings.Contains(line, fullHash) {
+			t.Fatalf("log leaks full 56B hash: %q", line)
+		}
+		if strings.Contains(line, fullHash[:9]) {
+			t.Fatalf("log exposes more than 8B hash prefix: %q", line)
+		}
+		if strings.Contains(line, wantPrefix) {
+			foundPrefix = true
+		}
+	}
+	if !foundPrefix {
+		t.Fatalf("expected truncated %q in close log, got %v", wantPrefix, lines)
+	}
+}
+
+func TestHashPrefix(t *testing.T) {
+	if got := hashPrefix(""); got != "" {
+		t.Fatalf("got %q, want empty", got)
+	}
+	if got := hashPrefix("abcd"); got != "abcd" {
+		t.Fatalf("got %q, want abcd", got)
+	}
+	if got := hashPrefix("12345678"); got != "12345678" {
+		t.Fatalf("got %q, want 12345678", got)
+	}
+	if got := hashPrefix("1234567890abcdef"); got != "12345678" {
+		t.Fatalf("got %q, want 12345678", got)
+	}
 }

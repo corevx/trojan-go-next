@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/p4gefau1t/trojan-go/common"
@@ -66,7 +67,7 @@ type wsFrameConn struct {
 	writeMu      sync.Mutex
 	isClient     bool
 	pending      []byte // 上一帧超出调用方缓冲的剩余 payload
-	readClosed   bool
+	readClosed   atomic.Bool
 	writeScratch []byte // 客户端帧掩码暂存（写锁内复用，避免每帧分配）
 
 	// maskPool 客户端帧掩码密钥池（conn 建立时一次随机填充）
@@ -197,7 +198,7 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 		c.pending = c.pending[n:]
 		return n, nil
 	}
-	if c.readClosed {
+	if c.readClosed.Load() {
 		return 0, io.EOF
 	}
 
@@ -211,8 +212,10 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 
 		switch h.opcode {
 		case opPing, opPong, opClose:
-			// 控制帧 payload 必须 ≤ 125（RFC6455 §5.5），防恶意声明大
-			// 分配；控制帧也不允许分片
+			// 控制帧禁止分片且 payload 必须 ≤ 125（RFC6455 §5.5），防畸形帧与大分配
+			if !h.fin {
+				return 0, common.NewError("websocket fragmented control frame")
+			}
 			if h.length > 125 {
 				return 0, common.NewError("websocket control frame too large")
 			}
@@ -227,7 +230,7 @@ func (c *wsFrameConn) Read(p []byte) (int, error) {
 			case opPing:
 				_ = c.writeControlFrame(opPong, payload)
 			case opClose:
-				c.readClosed = true
+				c.readClosed.Store(true)
 				_ = c.writeControlFrame(opClose, nil)
 				return 0, io.EOF
 			}
@@ -303,6 +306,30 @@ func (c *wsFrameConn) readFramePayload(p []byte, h wsFrameHeader, maskPos int) (
 	return int(h.length), nil
 }
 
+// encodeBinaryHeader encodes a FIN binary frame header into header and returns
+// the header length excluding the optional 4-byte masking key.
+func encodeBinaryHeader(header *[14]byte, length int, masked bool) int {
+	header[0] = 0x80 | opBinary
+	pos := 2
+	maskBit := byte(0)
+	if masked {
+		maskBit = 0x80
+	}
+	switch {
+	case length <= 125:
+		header[1] = maskBit | byte(length)
+	case length <= 0xFFFF:
+		header[1] = maskBit | 126
+		binary.BigEndian.PutUint16(header[pos:], uint16(length))
+		pos += 2
+	default:
+		header[1] = maskBit | 127
+		binary.BigEndian.PutUint64(header[pos:], uint64(length))
+		pos += 8
+	}
+	return pos
+}
+
 // Write 将 p 作为单个 FIN 置位的 binary 数据帧写出；客户端帧按 RFC6455
 // 掩码（掩码密钥取自池）。数据不经中间拷贝直接分块掩码写出
 func (c *wsFrameConn) Write(p []byte) (int, error) {
@@ -311,33 +338,8 @@ func (c *wsFrameConn) Write(p []byte) (int, error) {
 
 	// 最大头长：2 + 8(64bit len) + 4(掩码) = 14
 	var header [14]byte
-	header[0] = 0x80 | opBinary
-	pos := 2
 	length := len(p)
-	switch {
-	case length <= 125:
-		if c.isClient {
-			header[1] = 0x80 | byte(length)
-		} else {
-			header[1] = byte(length)
-		}
-	case length <= 0xFFFF:
-		if c.isClient {
-			header[1] = 0x80 | 126
-		} else {
-			header[1] = 126
-		}
-		binary.BigEndian.PutUint16(header[pos:], uint16(length))
-		pos += 2
-	default:
-		if c.isClient {
-			header[1] = 0x80 | 127
-		} else {
-			header[1] = 127
-		}
-		binary.BigEndian.PutUint64(header[pos:], uint64(length))
-		pos += 8
-	}
+	pos := encodeBinaryHeader(&header, length, c.isClient)
 
 	if !c.isClient {
 		// 服务端帧不掩码：头+载荷一次向量写
@@ -365,7 +367,9 @@ func (c *wsFrameConn) Write(p []byte) (int, error) {
 	return length, nil
 }
 
-// WriteBuffers 支持 header+payload 向量写透传（服务端帧不掩码时）
+// WriteBuffers writes v as a single unmasked FIN binary RFC6455 frame on the
+// server side (preserving scatter-gather), returning payload bytes written
+// (excluding the frame header). Client frames fall back to per-slice masked Write.
 func (c *wsFrameConn) WriteBuffers(v [][]byte) (int, error) {
 	if c.isClient {
 		// 客户端帧需掩码，退化为逐段写
@@ -379,15 +383,36 @@ func (c *wsFrameConn) WriteBuffers(v [][]byte) (int, error) {
 		}
 		return total, nil
 	}
+	var totalLen int
+	for _, b := range v {
+		totalLen += len(b)
+	}
+	if totalLen == 0 {
+		return 0, nil
+	}
+	var header [14]byte
+	pos := encodeBinaryHeader(&header, totalLen, false)
+	bufs := make([][]byte, 0, len(v)+1)
+	bufs = append(bufs, header[:pos])
+	bufs = append(bufs, v...)
+
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return common.WriteBuffers(c.Conn, v)
+	n, err := common.WriteBuffers(c.Conn, bufs)
+	if n <= pos {
+		return 0, err
+	}
+	written := n - pos
+	if written > totalLen {
+		written = totalLen
+	}
+	return written, err
 }
 
 // Close 发送 close 帧（尽力而为）并关闭底层连接
 func (c *wsFrameConn) Close() error {
 	c.writeMu.Lock()
-	if !c.readClosed {
+	if !c.readClosed.Load() {
 		_ = c.Conn.SetWriteDeadline(time.Now().Add(time.Second))
 		_ = c.writeControlFrameLocked(opClose, nil)
 	}

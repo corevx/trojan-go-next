@@ -249,17 +249,19 @@ func TestIPRefcount(t *testing.T) {
 	if user.AddIP("3.3.3.3") {
 		t.Fatal("quota exhausted: third ip must be rejected")
 	}
-	// remaining connections of 1.1.1.1 close one by one
+	// remaining connections of 1.1.1.1 close one by one (2 refs left -> 1 ref left; 2.2.2.2 still alive)
 	user.DelIP("1.1.1.1")
-	if user.GetIP() != 1 {
-		t.Fatalf("slot released too early: got %d", user.GetIP())
+	if user.GetIP() != 2 {
+		t.Fatalf("slot released too early: got %d, want 2", user.GetIP())
 	}
 	user.DelIP("1.1.1.1")
-	if user.GetIP() != 1 {
-		t.Fatalf("slot must be held until last ref closes, got %d", user.GetIP())
+	if user.GetIP() != 1 { // 1.1.1.1 last ref closed; 2.2.2.2 still alive
+		t.Fatalf("expected 1 slot after last ref of 1.1.1.1 closes, got %d", user.GetIP())
 	}
-	// last reference closes: slot freed
-	user.DelIP("1.1.1.1")
+	// extra DelIP for 1.1.1.1 must be a no-op returning false
+	if user.DelIP("1.1.1.1") {
+		t.Fatal("extra DelIP for absent ip must return false")
+	}
 	if user.GetIP() != 1 { // 2.2.2.2 still alive
 		t.Fatalf("unexpected slot count: got %d, want 1", user.GetIP())
 	}
@@ -311,6 +313,92 @@ func TestIPConcurrentAddDel(t *testing.T) {
 	}
 	if !user.AddIP("9.9.9.9") {
 		t.Fatal("admission must recover after stress")
+	}
+}
+
+// TestIPRefcountTwoConnsNoBypass is a regression test for the initial-0 refcount
+// bug: two concurrent connections from the same IP must keep the quota slot
+// occupied after the first closes, still reject a new distinct IP, and only
+// release the slot once the second connection closes.
+func TestIPRefcountTwoConnsNoBypass(t *testing.T) {
+	cfg := &Config{Passwords: nil}
+	ctx := config.WithConfig(context.Background(), Name, cfg)
+	auth, err := NewAuthenticator(ctx)
+	common.Must(err)
+	common.Must(auth.AddUser("u2"))
+	_, user := auth.AuthUser("u2")
+	user.SetIPLimit(1)
+
+	if !user.AddIP("1.1.1.1") {
+		t.Fatal("first conn must be admitted")
+	}
+	if !user.AddIP("1.1.1.1") {
+		t.Fatal("second conn from same IP must be admitted via refcount")
+	}
+	if user.GetIP() != 1 {
+		t.Fatalf("expected 1 occupied slot, got %d", user.GetIP())
+	}
+
+	// Disconnect first conn: second conn is still active, so slot stays held.
+	if !user.DelIP("1.1.1.1") {
+		t.Fatal("first DelIP must succeed")
+	}
+	if user.GetIP() != 1 {
+		t.Fatalf("quota bypassed: slot dropped to %d while second conn active", user.GetIP())
+	}
+	if user.AddIP("2.2.2.2") {
+		t.Fatal("quota bypassed: new distinct IP admitted while second conn active")
+	}
+
+	// Disconnect second conn: slot is finally released.
+	if !user.DelIP("1.1.1.1") {
+		t.Fatal("second DelIP must succeed")
+	}
+	if user.GetIP() != 0 {
+		t.Fatalf("expected 0 occupied slots after last conn closes, got %d", user.GetIP())
+	}
+	if !user.AddIP("2.2.2.2") {
+		t.Fatal("new distinct IP must be admitted after quota freed")
+	}
+}
+
+// TestIPConcurrentQuotaNoBypass ensures concurrent AddIP/DelIP with a tight
+// quota never exceeds maxIPNum and leaves zero leaked slots.
+func TestIPConcurrentQuotaNoBypass(t *testing.T) {
+	cfg := &Config{Passwords: nil}
+	ctx := config.WithConfig(context.Background(), Name, cfg)
+	auth, err := NewAuthenticator(ctx)
+	common.Must(err)
+	common.Must(auth.AddUser("u3"))
+	_, user := auth.AuthUser("u3")
+	const limit = 2
+	user.SetIPLimit(limit)
+
+	const goroutines = 16
+	const iters = 200
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			ip := "192.0.2." + strconv.Itoa(id%5)
+			for j := 0; j < iters; j++ {
+				if user.AddIP(ip) {
+					if got := user.GetIP(); got > limit {
+						t.Errorf("ip quota exceeded: got %d > %d", got, limit)
+					}
+					user.DelIP(ip)
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if user.GetIP() != 0 {
+		t.Fatalf("refcount leak: got %d slots after all dels", user.GetIP())
 	}
 }
 

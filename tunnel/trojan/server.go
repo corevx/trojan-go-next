@@ -45,6 +45,14 @@ func sanitizeHash(b []byte) string {
 	return hex.EncodeToString(b)
 }
 
+func hashPrefix(hash string) string {
+	const maxPrefix = 8
+	if len(hash) > maxPrefix {
+		return hash[:maxPrefix]
+	}
+	return hash
+}
+
 func isHexChar(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
@@ -104,7 +112,7 @@ func (c *InboundConn) Close() error {
 	if c.metadata != nil {
 		log.WithFields(log.Fields{
 			"conn_id":  c.connID,
-			"user":     c.hash,
+			"user":     hashPrefix(c.hash),
 			"remote":   c.Conn.RemoteAddr().String(),
 			"target":   c.metadata.Address.String(),
 			"sent":     common.HumanFriendlyTraffic(atomic.LoadUint64(&c.sent)),
