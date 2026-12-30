@@ -81,6 +81,68 @@ Only facts and measurements verified directly on this machine (`linux/arm64` Doc
 
 ---
 
+## Performance & Stress Benchmark (Linux `x86_64`)
+
+Measured on `rain` (`Linux 5.15.0-171-generic x86_64`, `Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz`, 4 vCPU, `15Gi` RAM / `4.2Gi` available, `ulimit -n 65535`, loopback `127.0.0.1`). Raw unedited output: `rain:/home/ubuntu/trojan-rs-test/bench-report-20261230.txt`.
+
+- **Binaries**: `trojan-rs 0.1.0` (`x86_64-unknown-linux-musl` static-pie, `aws-lc-rs`, **`6.8M`**) vs `Trojan-Go v1.5.1-hotfix` (`34d1d242ed9a7d1f38e102fa78ddab27d5c96f06`, `CGO_ENABLED=0 amd64`, `19M`).
+- **Methodology**: Same Go load generator (`ClientSessionCache: nil`, every connection performs a full TLS handshake) and identical `127.0.0.1` echo/sink/HTTP fallback upstreams.
+
+### 1. TLS Connect Concurrency Ladder (C64 → C1000, 4 KiB echo, `hold=600ms`)
+
+`trojan-rs` defaults to `max_handshake_concurrency: 256` (so C512/C1000 intentionally shed excess handshakes to cap memory/CPU). Both default (`256`) and raised (`1024`) settings are reported:
+
+| Target | C | OK / Err | Total (ms) | Setup (conn/s) | p50 / p95 / p99 / max (ms) | Idle / Peak RSS (kB) | VmHWM (kB) | Peak FDs | CPU (ms) |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| `go` | 64 | 64 / 0 | 707.0 | 598.1 | 81.30 / 104.93 / 105.25 / 105.68 | 15,576 / 22,288 | 23,048 | 66 | 190 |
+| `go` | 256 | 256 / 0 | 986.1 | 663.1 | 220.69 / 346.42 / 357.83 / 373.37 | 14,344 / 25,748 | 26,260 | 165 | 720 |
+| `go` | 512 | 512 / 0 | 1,355.2 | 678.0 | 567.56 / 696.21 / 735.20 / 741.79 | 14,844 / 37,704 | 38,524 | 623 | 1,480 |
+| `go` | 1000 | 1000 / 0 | 2,096.1 | 668.4 | 973.66 / 1,378.35 / 1,412.59 / 1,483.44 | 14,388 / 49,428 | 49,452 | 1,027 | 2,740 |
+| `rs` (cap 256) | 64 | 64 / 0 | 754.4 | 414.5 | 149.86 / 152.85 / 153.35 / 153.52 | 3,988 / 8,100 | 8,132 | 138 | 140 |
+| `rs` (cap 256) | 256 | 256 / 0 | 1,800.1 | 213.3 | 232.66 / 1,153.43 / 1,155.44 / 1,174.04 | 3,864 / 11,612 | 11,612 | 316 | 490 |
+| `rs` (cap 256) | 512 | 393 / 119 | 1,884.1 | 306.0 | 430.88 / 1,201.49 / 1,204.00 / 1,206.43 | 4,052 / 15,832 | 15,884 | 548 | 730 |
+| `rs` (cap 256) | 1000 | 521 / 479 | 1,837.9 | 420.9 | 609.83 / 1,149.68 / 1,150.76 / 1,151.40 | 4,132 / 22,896 | 22,952 | 842 | 930 |
+| `rs` (cap 1024) | 64 | 64 / 0 | 801.6 | 317.5 | 196.29 / 199.65 / 200.66 / 200.73 | 3,924 / 8,036 | 8,240 | 138 | 160 |
+| `rs` (cap 1024) | 256 | 256 / 0 | 1,784.9 | 216.0 | 254.92 / 1,127.96 / 1,128.44 / 1,128.57 | 3,888 / 11,324 | 11,332 | 292 | 480 |
+| `rs` (cap 1024) | 512 | 512 / 0 | 2,002.9 | 365.0 | 345.97 / 1,325.12 / 1,328.57 / 1,330.68 | 3,872 / 15,324 | 15,388 | 526 | 890 |
+| `rs` (cap 1024) | 1000 | 1000 / 0 | 3,917.0 | 301.5 | 863.59 / 3,180.41 / 3,183.60 / 3,184.41 | 4,120 / 40,036 | 40,100 | 1,768 | 1,760 |
+
+*Trade-off note*: `trojan-rs` uses **3.5×–3.9× less idle RSS**, **2.0×–2.8× less peak RSS** (at C64–C512), and **36% less CPU** at C1000 (`1,760ms` vs `2,740ms`), while Go `crypto/tls` currently completes large burst handshake waves faster (`p99 1.41s` vs `3.18s` at C1000).
+
+### 2. Single-Stream & Multi-Stream Throughput + HoL Isolation
+
+- **Single-stream TLS Connect (`128 MiB`)**:
+  - `go`: `269.4ms`, `475.11 MB/s`, `rss=16,308kB`, `hwm=16,308kB`, `cpu=200ms`
+  - `rs`: `215.4ms`, **`594.37 MB/s`**, **`rss=5,024kB`**, `hwm=5,120kB`, `cpu=220ms`
+- **TLS `reverse` + `frameshape` (`4096–16384`, `keepalive-jitter: 0.2`)**:
+
+| Stack | Single `64 MiB` | Multi `16×2 MiB` | Multi `64×2 MiB` | HoL (`64` probes during `64 MiB` bulk) |
+|---|---|---|---|---|
+| `go-cli → go-srv` (`smux v1`) | `208.87 MB/s` (`rss=19,768kB`, `hwm=19,768kB`, `cpu=230ms`) | `156.58 MB/s` (`rss=21,484kB`, `cpu=140ms`) | `185.42 MB/s` (`rss=25,104kB`, `cpu=460ms`) | `64/64`, `p50=15.32ms`, `p95=26.05ms`, `p99=30.62ms`, `max=34.41ms`, `hwm=26,444kB` |
+| `rs-cli → rs-srv` (`smux v1`, `0x04`) | `189.51 MB/s` (`rss=5,100kB`, `hwm=15,656kB`, `cpu=170ms`) | `122.34 MB/s` (`rss=5,336kB`, `cpu=170ms`) | `108.79 MB/s` (`rss=5,368kB`, `cpu=730ms`) | `64/64`, **`p50=7.20ms`, `p95=13.41ms`, `p99=14.56ms`, `max=14.73ms`**, `hwm=19,156kB` |
+| `rs-cli → rs-srv` (`smux v2`, `0x05`) | `135.18 MB/s` (`rss=5,136kB`, **`hwm=5,440kB`**, `cpu=240ms`) | `120.83 MB/s` (`rss=5,560kB`, `cpu=160ms`) | `110.64 MB/s` (`rss=5,980kB`, `cpu=460ms`) | `64/64`, `p50=7.81ms`, `p95=34.58ms`, `p99=34.76ms`, `max=34.96ms`, `hwm=18,596kB` |
+
+*Trade-off note*: Go currently leads raw multi-stream `reverse` throughput (`185.42 MB/s` vs `108.79–110.64 MB/s`), while `trojan-rs` holds **~3.7×–4.7× lower steady RSS**, cuts `smux v2` single-stream `VmHWM` to `5,440kB`, and halves `smux v1` HoL interactive latency (`p99 14.56ms` vs `30.62ms`).
+
+### 3. Anti-Probe + Slowloris Resilience (`80 GET` + `60 DEAD` + `60 Slowloris` + `64 legit TLS`)
+
+| Target | Legit OK | p50 / p99 / max (ms) | `GET` fallback | `DEAD` fallback | RSS / VmHWM (kB) | CPU (ms) |
+|---|---:|---|---:|---:|---:|---:|
+| `go` | 64/64 | 228.15 / 339.68 / 341.85 | 2/80 | 3/60 | 23,840 / 24,724 | 610 |
+| `rs` (cap 256) | 64/64 | 1,061.07 / 1,063.60 / 1,064.34 | **80/80** | **60/60** | 6,928 / 9,168 | **360** |
+| `rs` (cap 1024) | 64/64 | **150.08 / 160.17 / 160.22** | **80/80** | **60/60** | **6,176 / 9,268** | 370 |
+
+Go's `redirector.go` truncates most fallback HTTP responses upon client TCP half-close (`2/80` `GET`, `3/60` `DEAD`), whereas `trojan-rs` `relay_half_close` preserves **100%** (`80/80` and `60/60`). With default `max_handshake_concurrency: 256`, the 200 concurrent probes queue legitimate TLS handshakes (`p99=1,063.60ms`); with `1024`, legitimate `p99` drops to **`160.17ms`**.
+
+### 4. Short-Connection Storm & Leak Check (`3000` TLS Connects, 8 workers, 1 KiB echo, 5s settle)
+
+| Target | OK / Err | Elapsed (ms) | Rate (conn/s) | Before / After / 5s RSS (kB) | VmHWM (kB) | Before / After / 5s FDs | CPU (ms) |
+|---|---:|---:|---:|---|---:|---|---:|
+| `go` | 3000 / 0 | 4,485.8 | 668.8 | 14,840 / 23,012 / 23,012 | 24,092 | 6 / 8 / 6 | 8,270 |
+| `rs` | 3000 / 0 | **3,847.5** | **779.7** | **3,980 / 5,460 / 5,392** | **5,780** | 10 / 12 / 10 | **4,850** |
+
+---
+
 ## Quick Start & Verified Commands
 
 ### 1. Local Build & Test (`trojan-go-next` V1, this repo)
