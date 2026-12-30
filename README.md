@@ -143,6 +143,51 @@ Go's `redirector.go` truncates most fallback HTTP responses upon client TCP half
 
 ---
 
+## Same-Config Full-Feature Compatibility Matrix (`M1–M5`)
+
+Verified on `rain` (`Linux 5.15.0-171-generic x86_64`, `127.0.0.1:37300–37329`) by launching both `trojan-go v1.5.1-hotfix` (`sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`) and `trojan-rs 0.1.0` (`sha256=3136f08a740cee638acfbe1aa3894c69ba1c5b2989fd30d03957ac377a3666dd`) with **byte-for-byte identical** YAML/JSON configuration files via `../trojan-rs/scripts/full-compat-test.sh`. Raw output: `rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**).
+
+### Config Compatibility Alignment (`../trojan-rs/bins/trojan-rs`)
+
+- `transport-plugin: { enabled: true, type: plaintext }` maps directly to `ws_plain` (alongside `websocket.plain: true`)
+- `websocket.hostname` aliased to `websocket.host`
+- `reverse.users[].allow-ports` accepts bare integer ports and range strings (e.g. `[27061, "27062-27065"]`)
+- `mux` section shaping fields (`frame-min`, `frame-max`, `keepalive-jitter`) merged into `shaping` when unset
+- `log-level` accepts integers `0..=5` and strings; optional `ip-limit` wired to `IpQuotaTracker` (default `0` unlimited)
+- `ssl` accepts `reuse-session`, `fingerprint`, `curves`, `cipher`, `prefer-server-cipher`, `key-log`
+- Unsupported Tier 3 sections (`router`, `api`, `mysql`, `shadowsocks`, `shadowtls`, `reality`, etc.) are safely ignored with a `WARN` log
+
+### Result Summary (`M1–M5`)
+
+| Module | Scenario (identical config) | `trojan-go v1.5.1` | `trojan-rs v0.1.0` |
+|---|---|---|---|
+| **M1** | M1a kebab YAML + `mux` + `websocket.hostname` + `log-level: 1` + Tier 3 | `PASS` | `PASS` (+ `WARN` M1e) |
+| **M1** | M1b snake_case JSON (`users` list) | `PASS` | `PASS` |
+| **M1** | M1b-ext JSON `users` map + mixed integer/range `allow_ports` | — (`[]string` only) | `PASS` |
+| **M2** | M2a TCP Connect IPv4 `127.0.0.1` | `PASS` | `PASS` |
+| **M2** | M2b TCP Connect IPv6 `[::1]` | `PASS` | `PASS` |
+| **M2** | M2c TCP Connect domain `localhost` | `PASS` | `PASS` |
+| **M2** | M2d UDP Associate (`Cmd=0x03`, 16B + 1400B MTU × 5) | `PASS` | `PASS` |
+| **M2** | M2e Mux (`0x7f` `MUX_CONN` + no-CRLF `simplesocks`, 8 streams) | `PASS` | `PASS` |
+| **M3** | M3a same-port TLS + WSS + HTTPS fallback 3-way concurrent | `PASS` | `PASS` |
+| **M3** | M3b `ws_plain` (`transport-plugin: plaintext`) Connect + Reverse | `PASS` | `PASS` |
+| **M3** | M3c wrong WS path fallback | `PASS` | `PASS` |
+| **M3** | M3d legacy `v1.1.0` non-UTF-8 `TextFrame(0x1)` raw binary echo | `PASS` | `PASS` |
+| **M4** | M4a–c `Bind`/`Ping`-`Pong`/`Unbind`/Rebind/ACL (`<1024`, unauth, `CodeLimit`, `CodeInUse`) | `PASS` | `PASS` |
+| **M4** | M4d client `SIGKILL` reclaims port & allows immediate rebind | `PASS` | `PASS` |
+| **M4** | M4f `smux v2` (`0x05`) + cross-user guard + `same_user_preempt` | — (Rust ext) | `PASS` |
+| **M5** | M5a anti-probe (`GET /`, `DEAD /`, 4 KiB header, wrong password, TCP half-close) | `DIFF` (`HALF_CLOSE_OK=false`, `BAD_PW_FB=false`) | `PASS` (5/5 `true`) |
+| **M5** | M5b `plain_http_response` static file (`remote_port=0`, `fallback_port=0`) | `DIFF` (did not bind) | `PASS` |
+| **M5** | M5c no-SAN self-signed + IP SNI + `cert_pin_sha256` match | — (Rust check) | `PASS` |
+| **M5** | M5d ACME cert hot-reload zero-drop on live `reverse` tunnel | — (Rust check) | `PASS` |
+| **M5** | M5e `ip-limit=1` (2 conns same IP, close 1 blocks 2nd IP, close 2 admits) | — (Rust check) | `PASS` |
+| **M5** | M5f log audit across all runs incl. `log-level: 0` (0 full 56B hash / 0 pw) | — (verified in Docker) | `PASS` |
+| **M5** | M5g `SIGTERM` graceful shutdown releases listener + reverse ports | — (Rust check) | `PASS` |
+
+Note on `M5` `DIFF` items: `trojan-go v1.5.1` reflects its known `redirector.go` EOF→Close truncation under client TCP half-close (`HALF_CLOSE_OK=false`, `BAD_PW_FB=false`; `GET_NO_FIN_OK=true`, `DEAD_OK=true`, `BIG4K_OK=true`) and its `tls/server.go` behavior when both `remote_port` and `fallback_port` are `0`. All 40 runnable cases passed with `0` failures.
+
+---
+
 ## Quick Start & Verified Commands
 
 ### 1. Local Build & Test (`trojan-go-next` V1, this repo)

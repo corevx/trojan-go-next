@@ -143,6 +143,51 @@ Go 的 `redirector.go` 在客户端 TCP 半关闭时会截断绝大多数回落 
 
 ---
 
+## 同配置全功能兼容测试矩阵（`M1–M5`）
+
+在 `rain`（`Linux 5.15.0-171-generic x86_64`，`127.0.0.1:37300–37329`）上通过 `../trojan-rs/scripts/full-compat-test.sh` 使用**逐字节完全相同的** YAML / JSON 配置文件分别启动 `trojan-go v1.5.1-hotfix`（`sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`）与 `trojan-rs 0.1.0`（`sha256=3136f08a740cee638acfbe1aa3894c69ba1c5b2989fd30d03957ac377a3666dd`）实测。原始未编辑报告：`rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230.txt`（**`PASS=40`，`DIFF=2`，`FAIL=0`**）。
+
+### 配置兼容补齐项（`../trojan-rs/bins/trojan-rs`）
+
+- `transport-plugin: { enabled: true, type: plaintext }` 自动映射为 `ws_plain`（保留 `websocket.plain: true` 兼容）
+- `websocket.hostname` 与 `websocket.host` 互为别名
+- `reverse.users[].allow-ports` 同时支持裸整数端口与区间字符串（如 `[27061, "27062-27065"]`）
+- 顶层 `mux` 节的 `frame-min` / `frame-max` / `keepalive-jitter` 自动并入 `shaping`
+- `log-level` 同时支持整数 `0..=5` 与字符串；可选 `ip-limit` 接线至 `IpQuotaTracker`（默认 `0` 不限）
+- `ssl` 兼容 `reuse-session`、`fingerprint`、`curves`、`cipher`、`prefer-server-cipher`、`key-log`
+- 不支持的 Tier 3 节（`router`、`api`、`mysql`、`shadowsocks`、`shadowtls`、`reality` 等）安全忽略并输出 `WARN`
+
+### 测试矩阵汇总（`M1–M5`）
+
+| 模块 | 测试场景（同一份配置文件） | `trojan-go v1.5.1` | `trojan-rs v0.1.0` |
+|---|---|---|---|
+| **M1** | M1a kebab YAML + `mux` + `websocket.hostname` + `log-level: 1` + Tier 3 | `PASS` | `PASS`（含 `WARN` M1e） |
+| **M1** | M1b snake_case JSON（`users` list） | `PASS` | `PASS` |
+| **M1** | M1b-ext JSON `users` map + 混整数/区间 `allow_ports` | —（仅 `[]string`） | `PASS` |
+| **M2** | M2a TCP Connect IPv4 `127.0.0.1` | `PASS` | `PASS` |
+| **M2** | M2b TCP Connect IPv6 `[::1]` | `PASS` | `PASS` |
+| **M2** | M2c TCP Connect 域名 `localhost` | `PASS` | `PASS` |
+| **M2** | M2d UDP Associate（`Cmd=0x03`，16B + 1400B MTU × 5） | `PASS` | `PASS` |
+| **M2** | M2e Mux（`0x7f` `MUX_CONN` + 无 CRLF `simplesocks`，8 并发流） | `PASS` | `PASS` |
+| **M3** | M3a 同端口 TLS + WSS + HTTPS 回落三路并发 | `PASS` | `PASS` |
+| **M3** | M3b `ws_plain`（`transport-plugin: plaintext`）Connect + Reverse | `PASS` | `PASS` |
+| **M3** | M3c 错误 WS path 无损回落 | `PASS` | `PASS` |
+| **M3** | M3d 旧版 `v1.1.0` 非 UTF-8 `TextFrame(0x1)` 原始二进制回显 | `PASS` | `PASS` |
+| **M4** | M4a–c `Bind`/`Ping`-`Pong`/`Unbind`/重绑/ACL（`<1024`、未授权、`CodeLimit`、`CodeInUse`） | `PASS` | `PASS` |
+| **M4** | M4d 客户端 `SIGKILL` 强杀后服务端自动回收端口并允许立即重绑 | `PASS` | `PASS` |
+| **M4** | M4f `smux v2`（`0x05`）+ 跨用户防护 + `same_user_preempt` | —（Rust 扩展） | `PASS` |
+| **M5** | M5a 抗探测（`GET /`、`DEAD /`、4 KiB 大头、错密码、TCP 半关闭） | `DIFF`（`HALF_CLOSE_OK=false`，`BAD_PW_FB=false`） | `PASS`（5/5 `true`） |
+| **M5** | M5b `plain_http_response` 静态文件（`remote_port=0`，`fallback_port=0`） | `DIFF`（未绑定监听） | `PASS` |
+| **M5** | M5c 无 SAN 自签证书 + IP SNI + `cert_pin_sha256` 匹配 | —（Rust 校验） | `PASS` |
+| **M5** | M5d ACME 证书热重载零断链（活跃 `reverse` 隧道期间换证） | —（Rust 校验） | `PASS` |
+| **M5** | M5e `ip-limit=1`（同 IP 2 条断 1 条仍拒新 IP，断第 2 条放行） | —（Rust 校验） | `PASS` |
+| **M5** | M5f 全程日志审计含 `log-level: 0`（0 完整 56B hash / 0 明文密码） | —（Docker 已验） | `PASS` |
+| **M5** | M5g `SIGTERM` 优雅退出释放监听与反向端口 | —（Rust 校验） | `PASS` |
+
+`M5` 两项 `DIFF` 说明：`trojan-go v1.5.1` 体现其已知 `redirector.go` 客户端 TCP 半关闭 EOF→Close 截断行为（`HALF_CLOSE_OK=false`、`BAD_PW_FB=false`；`GET_NO_FIN_OK=true`、`DEAD_OK=true`、`BIG4K_OK=true`），以及 `remote_port==0 && fallback_port==0` 时的 `tls/server.go` 未绑定监听行为。全部 40 项可运行测试均通过，`0` 失败。
+
+---
+
 ## 快速上手与实跑命令
 
 ### 1. 本地构建与测试（`trojan-go-next` V1，本仓）
