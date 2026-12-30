@@ -1,4 +1,16 @@
-# Trojan-Go-Next (V2 Architecture Guide)
+# Trojan-Go-Next (DEPRECATED — Frozen at `v1.5.1`)
+
+> [!CAUTION]
+> **This repository (`corevx/trojan-go-next`) is officially DEPRECATED and frozen at `v1.5.1`** (which includes the final 3 P0 hotfixes: `AddIP` quota bypass, 56B hash log truncation, and WebSocket `WriteBuffers`/race/control-frame fixes). This repository will be archived/sunset with no further feature development.
+>
+> For all production and new deployments, migrate to the protocol-compatible, memory-safe, higher-performance Rust rewrite:
+> - **Repository**: [https://github.com/corevx/trojan-rs](https://github.com/corevx/trojan-rs)
+> - **Documentation**: [https://corevx.github.io/trojan-rs/](https://corevx.github.io/trojan-rs/)
+>
+> **3-Step Migration**:
+> 1. Validate your existing YAML/JSON config directly: `/usr/local/bin/trojan-rs -c /etc/tg-ops/config.yaml --check-config`
+> 2. Update systemd `ExecStart` flag from `-config` to `--config` (or `-c`)
+> 3. Perform an atomic inode swap while keeping a rollback backup (`cp /usr/local/bin/tg-ops /usr/local/bin/tg-ops.bak && cp trojan-rs /usr/local/bin/tg-ops.new && mv /usr/local/bin/tg-ops.new /usr/local/bin/tg-ops`)
 
 [简体中文](README_cn.md) | [English](README.md) | [V1 Archive (EN)](README.v1.md) | [V1 归档 (ZH)](README_cn.v1.md)
 

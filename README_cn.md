@@ -1,4 +1,16 @@
-# Trojan-Go-Next（V2 架构总览）
+# Trojan-Go-Next（已弃用 DEPRECATED — 最终停留在 `v1.5.1`）
+
+> [!CAUTION]
+> **本仓库（`corevx/trojan-go-next`）已正式弃用（DEPRECATED），版本号最终停留在 `v1.5.1`**（包含 3 处 P0 安全热修：`AddIP` 配额绕过、56B hash 日志截断、WebSocket `WriteBuffers`/跨锁竞态/分片控制帧拦截），后续将归档关停，不再开发新特性。
+>
+> 所有生产环境与新部署请全面迁移至协议完全兼容、内存安全且性能更高的 Rust 重写版：
+> - **代码仓库**：[https://github.com/corevx/trojan-rs](https://github.com/corevx/trojan-rs)
+> - **文档站点**：[https://corevx.github.io/trojan-rs/](https://corevx.github.io/trojan-rs/)
+>
+> **3 步平滑迁移指引**：
+> 1. 直接校验现有 YAML/JSON 配置：`/usr/local/bin/trojan-rs -c /etc/tg-ops/config.yaml --check-config`
+> 2. 将 systemd `ExecStart` 中的配置参数由 `-config` 改为 `--config`（或 `-c`）
+> 3. 保留 `.bak` 回滚备份并原子替换 inode（`cp /usr/local/bin/tg-ops /usr/local/bin/tg-ops.bak && cp trojan-rs /usr/local/bin/tg-ops.new && mv /usr/local/bin/tg-ops.new /usr/local/bin/tg-ops`）
 
 [简体中文](README_cn.md) | [English](README.md) | [V1 归档 (ZH)](README_cn.v1.md) | [V1 Archive (EN)](README.v1.md)
 
