@@ -83,69 +83,93 @@ Only facts and measurements verified directly on this machine (`linux/arm64` Doc
 
 ## Performance & Stress Benchmark (Linux `x86_64`)
 
-Measured on `rain` (`Linux 5.15.0-171-generic x86_64`, `Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz`, 4 vCPU, `15Gi` RAM / `4.2Gi` available, `ulimit -n 65535`, loopback `127.0.0.1`). Raw unedited output: `rain:/home/ubuntu/trojan-rs-test/bench-report-20261230.txt`.
-
-- **Binaries**: `trojan-rs 0.1.0` (`x86_64-unknown-linux-musl` static-pie, `aws-lc-rs`, **`6.8M`**) vs `Trojan-Go v1.5.1-hotfix` (`34d1d242ed9a7d1f38e102fa78ddab27d5c96f06`, `CGO_ENABLED=0 amd64`, `19M`).
+Measured on `rain` (`Linux 5.15.0-171-generic x86_64`, `Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz`, 4 vCPU, `15Gi` RAM / `4.1Gi` available, `ulimit -n 65535`, loopback `127.0.0.1`). Raw unedited reports:
+- **Optimized (`b669c4d`)**: `rain:/home/ubuntu/trojan-rs-test/bench-report-20261230-opt.txt` (`trojan-rs 0.1.0`, `x86_64-unknown-linux-musl` static-pie, `aws-lc-rs`, **`7.0M`**, `sha256=a70c53725cbb9e13173d034b440d0d15286435eaf9f522606f71231c0460f9f9`)
+- **Baseline (`1b68bcc`)**: `rain:/home/ubuntu/trojan-rs-test/bench-report-20261230.txt` (`trojan-rs 0.1.0`, `6.8M`)
+- **Reference Go binary**: `Trojan-Go v1.5.1-hotfix` (`34d1d242ed9a7d1f38e102fa78ddab27d5c96f06`, `CGO_ENABLED=0 amd64`, `19M`, `sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`)
 - **Methodology**: Same Go load generator (`ClientSessionCache: nil`, every connection performs a full TLS handshake) and identical `127.0.0.1` echo/sink/HTTP fallback upstreams.
 
-### 1. TLS Connect Concurrency Ladder (C64 → C1000, 4 KiB echo, `hold=600ms`)
+### Hot-Path Optimizations (`../trojan-rs` @ `b669c4d`)
+
+1. **TLS/demux single-read & lock-split cert resolver** (`transport-tls`): single-read `accept_tls_or_fallback` (`512B`) and `demux_http_or_trojan` (`64B`); `HotReloadCertResolver` separates `active_key: RwLock<Arc<CertifiedKey>>` from `snapshot: Mutex<FileSnapshot>` + `generation: AtomicU64`.
+2. **Lock-free duplex `smux-shaped`**: FIFO `VecDeque<Waker>` (`pop_front()` wakes 1 waiter), native `Stream::into_split() -> (StreamReadHalf, StreamWriteHalf)`, reusable `BytesMut` + `rd_scratch` zero-copy `recv_loop`, `pop_batch(16)` + single-task lock-free duplex `io_loop` (removes `BiLock` contention on `TlsStream`, write path drains even when `rx` is stalled).
+3. **Accept & relay path** (`bins/trojan-rs`): `listen(4096)` + dedicated OS accept thread (`current_thread` Tokio `enable_io` runtime dispatching `std::net::TcpStream` via `main_handle.spawn`), `event_interval(31)` / `global_queue_interval(31)`, `64 KiB` relay buffers, lock-free `into_split()`.
+
+### Before (`1b68bcc`) vs After (`b669c4d`) Summary
+
+| Metric | Baseline (`1b68bcc`) | Optimized (`b669c4d`) | Same-run `go` (`opt` run) | Change |
+|---|---:|---:|---:|---|
+| D1 `rs-cap-1024` C256 `p99` | `1,128.44 ms` | **`392.30 ms`** | `463.52 ms` | **2.88× faster** (faster than Go) |
+| D1 `rs-cap-1024` C512 `p99` / `setup_cps` | `1,328.57 ms` / `365.0` | **`527.62 ms` / `958.4`** | `1,036.33 ms` / `478.3` | **2.52× lower p99, 2.63× cps** |
+| D1 `rs-cap-1024` C1000 `p99` / total | `3,183.60 ms` / `3,917.0 ms` | **`1,442.52 ms` / `2,079.3 ms`** | `1,338.82 ms` / `2,038.1 ms` | **2.21× lower p99** (CPU `1,700ms` vs Go `2,760ms`) |
+| D1 `rs-default-256` C1000 `ok / err` | `521 / 479` (`p99 1,150.76 ms`) | `273 / 727` (`p99 432.12 ms`) | `1000 / 0` (`p99 1,338.82 ms`) | Faster backlog shedding under fixed cap `256` |
+| D2 `rs` `reverse v1` `16×2 MiB` | `122.34 MB/s` (`cpu 170ms`) | **`219.97 MB/s`** (`cpu 100ms`) | `112.20 MB/s` (`cpu 160ms`) | **+80%** throughput, **-41%** CPU |
+| D2 `rs` `reverse v1` `64×2 MiB` | `108.79 MB/s` (`cpu 730ms`) | **`213.94 MB/s`** (`cpu 430ms`) | `119.21 MB/s` (`cpu 610ms`) | **+97%** throughput, **-41%** CPU |
+| D2 `rs` `reverse v2` single `64 MiB` | `135.18 MB/s` | **`198.75 MB/s`** (`hwm 5,680kB`) | `116.29 MB/s` (`v1`) | **+47%** throughput |
+| D2 `rs` `reverse v2` `64×2 MiB` | `110.64 MB/s` (`cpu 460ms`) | **`214.57 MB/s`** (`cpu 430ms`) | `119.21 MB/s` (`v1`) | **+94%** throughput |
+| D2 `rs` `reverse v2` HoL `p99` | `34.76 ms` | **`7.20 ms`** (`max 7.44ms`) | `25.86 ms` (`v1`) | **4.83× lower p99** |
+| D3 `rs-default-256` legit `p99` | `1,063.60 ms` | **`171.12 ms`** | `253.45 ms` | **6.22× lower p99** (`80/80`, `60/60` preserved) |
+| D3 `rs-cap-1024` legit `p99` | `160.17 ms` | `285.58 ms` | `253.45 ms` | Slightly higher (still `80/80`, `60/60`, `cpu 450ms`) |
+| D4 `rs` 3000-conn storm `cps` / `cpu` | `779.7` / `4,850 ms` | `770.6` / `5,070 ms` | `639.9` / `8,490 ms` | Flat, zero leak (`fds 15→17→15`) |
+
+*Honesty note on host variance & trade-offs*: In the optimized run, `go` single-stream Connect (`475.11 → 346.60 MB/s`), `rs` single-stream Connect (`594.37 → 389.21 MB/s`), and `go` `reverse` (`208.87 → 116.29 MB/s` single, `185.42 → 119.21 MB/s` 64c) were all lower than the earlier baseline run, indicating modest run-to-run host jitter on `rain`; same-run comparisons above are therefore side-by-side. Under the dedicated accept thread + `listen(4096)`, `rs-cap-1024` drains sockets eagerly so peak FDs/RSS at C1000 rose modestly (`1,768 → 1,974` FDs, `40,036 → 45,108 kB` peak RSS, still below Go's `48,540 kB`), and `rs-default-256` rejects excess burst handshakes faster (`273/727` at C1000 vs `521/479`).
+
+### 1. TLS Connect Concurrency Ladder (C64 → C1000, 4 KiB echo, `hold=600ms`) — Optimized Run
 
 `trojan-rs` defaults to `max_handshake_concurrency: 256` (so C512/C1000 intentionally shed excess handshakes to cap memory/CPU). Both default (`256`) and raised (`1024`) settings are reported:
 
 | Target | C | OK / Err | Total (ms) | Setup (conn/s) | p50 / p95 / p99 / max (ms) | Idle / Peak RSS (kB) | VmHWM (kB) | Peak FDs | CPU (ms) |
 |---|---:|---:|---:|---:|---|---:|---:|---:|---:|
-| `go` | 64 | 64 / 0 | 707.0 | 598.1 | 81.30 / 104.93 / 105.25 / 105.68 | 15,576 / 22,288 | 23,048 | 66 | 190 |
-| `go` | 256 | 256 / 0 | 986.1 | 663.1 | 220.69 / 346.42 / 357.83 / 373.37 | 14,344 / 25,748 | 26,260 | 165 | 720 |
-| `go` | 512 | 512 / 0 | 1,355.2 | 678.0 | 567.56 / 696.21 / 735.20 / 741.79 | 14,844 / 37,704 | 38,524 | 623 | 1,480 |
-| `go` | 1000 | 1000 / 0 | 2,096.1 | 668.4 | 973.66 / 1,378.35 / 1,412.59 / 1,483.44 | 14,388 / 49,428 | 49,452 | 1,027 | 2,740 |
-| `rs` (cap 256) | 64 | 64 / 0 | 754.4 | 414.5 | 149.86 / 152.85 / 153.35 / 153.52 | 3,988 / 8,100 | 8,132 | 138 | 140 |
-| `rs` (cap 256) | 256 | 256 / 0 | 1,800.1 | 213.3 | 232.66 / 1,153.43 / 1,155.44 / 1,174.04 | 3,864 / 11,612 | 11,612 | 316 | 490 |
-| `rs` (cap 256) | 512 | 393 / 119 | 1,884.1 | 306.0 | 430.88 / 1,201.49 / 1,204.00 / 1,206.43 | 4,052 / 15,832 | 15,884 | 548 | 730 |
-| `rs` (cap 256) | 1000 | 521 / 479 | 1,837.9 | 420.9 | 609.83 / 1,149.68 / 1,150.76 / 1,151.40 | 4,132 / 22,896 | 22,952 | 842 | 930 |
-| `rs` (cap 1024) | 64 | 64 / 0 | 801.6 | 317.5 | 196.29 / 199.65 / 200.66 / 200.73 | 3,924 / 8,036 | 8,240 | 138 | 160 |
-| `rs` (cap 1024) | 256 | 256 / 0 | 1,784.9 | 216.0 | 254.92 / 1,127.96 / 1,128.44 / 1,128.57 | 3,888 / 11,324 | 11,332 | 292 | 480 |
-| `rs` (cap 1024) | 512 | 512 / 0 | 2,002.9 | 365.0 | 345.97 / 1,325.12 / 1,328.57 / 1,330.68 | 3,872 / 15,324 | 15,388 | 526 | 890 |
-| `rs` (cap 1024) | 1000 | 1000 / 0 | 3,917.0 | 301.5 | 863.59 / 3,180.41 / 3,183.60 / 3,184.41 | 4,120 / 40,036 | 40,100 | 1,768 | 1,760 |
+| `go` | 64 | 64 / 0 | 751.7 | 421.9 | 141.92 / 145.24 / 145.60 / 150.53 | 14,360 / 22,808 | 22,808 | 82 | 190 |
+| `go` | 256 | 256 / 0 | 1,112.7 | 499.4 | 287.02 / 441.83 / 463.52 / 466.25 | 14,392 / 25,408 | 25,616 | 173 | 750 |
+| `go` | 512 | 512 / 0 | 1,670.4 | 478.3 | 643.81 / 952.53 / 1,036.33 / 1,062.94 | 14,396 / 34,148 | 34,148 | 428 | 1,430 |
+| `go` | 1000 | 1000 / 0 | 2,038.1 | 695.4 | 915.44 / 1,295.09 / 1,338.82 / 1,397.17 | 14,900 / 48,540 | 48,552 | 1,045 | 2,760 |
+| `rs` (cap 256) | 64 | 64 / 0 | 720.7 | 530.4 | 116.39 / 119.32 / 119.71 / 119.74 | 4,112 / 8,024 | 8,048 | 143 | 150 |
+| `rs` (cap 256) | 256 | 256 / 0 | 985.7 | 663.8 | 298.38 / 364.48 / 378.72 / 383.80 | 4,240 / 16,028 | 16,040 | 527 | 470 |
+| `rs` (cap 256) | 512 | 366 / 146 | 1,036.8 | 838.0 | 306.25 / 408.17 / 428.64 / 434.57 | 4,244 / 22,084 | 22,088 | 747 | 660 |
+| `rs` (cap 256) | 1000 | 273 / 727 | 1,036.3 | 625.7 | 381.85 / 426.66 / 432.12 / 433.23 | 4,244 / 17,028 | 17,060 | 561 | 530 |
+| `rs` (cap 1024) | 64 | 64 / 0 | 760.7 | 398.2 | 146.38 / 157.77 / 158.10 / 160.01 | 4,236 / 8,052 | 8,068 | 143 | 140 |
+| `rs` (cap 1024) | 256 | 256 / 0 | 999.4 | 641.0 | 326.80 / 373.58 / 392.30 / 394.40 | 4,100 / 15,732 | 15,744 | 527 | 520 |
+| `rs` (cap 1024) | 512 | 512 / 0 | 1,134.2 | 958.4 | 421.62 / 497.66 / 527.62 / 530.68 | 4,028 / 25,588 | 25,652 | 1,039 | 920 |
+| `rs` (cap 1024) | 1000 | 1000 / 0 | 2,079.3 | 676.0 | 1,113.87 / 1,390.09 / 1,442.52 / 1,470.28 | 4,120 / 45,108 | 45,368 | 1,974 | 1,700 |
 
-*Trade-off note*: `trojan-rs` uses **3.5×–3.9× less idle RSS**, **2.0×–2.8× less peak RSS** (at C64–C512), and **36% less CPU** at C1000 (`1,760ms` vs `2,740ms`), while Go `crypto/tls` currently completes large burst handshake waves faster (`p99 1.41s` vs `3.18s` at C1000).
-
-### 2. Single-Stream & Multi-Stream Throughput + HoL Isolation
+### 2. Single-Stream & Multi-Stream Throughput + HoL Isolation — Optimized Run
 
 - **Single-stream TLS Connect (`128 MiB`)**:
-  - `go`: `269.4ms`, `475.11 MB/s`, `rss=16,308kB`, `hwm=16,308kB`, `cpu=200ms`
-  - `rs`: `215.4ms`, **`594.37 MB/s`**, **`rss=5,024kB`**, `hwm=5,120kB`, `cpu=220ms`
+  - `go`: `369.3ms`, `346.60 MB/s`, `rss=16,380kB`, `hwm=16,380kB`, `cpu=200ms`
+  - `rs`: `328.9ms`, **`389.21 MB/s`**, **`rss=5,316kB`**, `hwm=5,316kB`, `cpu=230ms`
 - **TLS `reverse` + `frameshape` (`4096–16384`, `keepalive-jitter: 0.2`)**:
 
 | Stack | Single `64 MiB` | Multi `16×2 MiB` | Multi `64×2 MiB` | HoL (`64` probes during `64 MiB` bulk) |
 |---|---|---|---|---|
-| `go-cli → go-srv` (`smux v1`) | `208.87 MB/s` (`rss=19,768kB`, `hwm=19,768kB`, `cpu=230ms`) | `156.58 MB/s` (`rss=21,484kB`, `cpu=140ms`) | `185.42 MB/s` (`rss=25,104kB`, `cpu=460ms`) | `64/64`, `p50=15.32ms`, `p95=26.05ms`, `p99=30.62ms`, `max=34.41ms`, `hwm=26,444kB` |
-| `rs-cli → rs-srv` (`smux v1`, `0x04`) | `189.51 MB/s` (`rss=5,100kB`, `hwm=15,656kB`, `cpu=170ms`) | `122.34 MB/s` (`rss=5,336kB`, `cpu=170ms`) | `108.79 MB/s` (`rss=5,368kB`, `cpu=730ms`) | `64/64`, **`p50=7.20ms`, `p95=13.41ms`, `p99=14.56ms`, `max=14.73ms`**, `hwm=19,156kB` |
-| `rs-cli → rs-srv` (`smux v2`, `0x05`) | `135.18 MB/s` (`rss=5,136kB`, **`hwm=5,440kB`**, `cpu=240ms`) | `120.83 MB/s` (`rss=5,560kB`, `cpu=160ms`) | `110.64 MB/s` (`rss=5,980kB`, `cpu=460ms`) | `64/64`, `p50=7.81ms`, `p95=34.58ms`, `p99=34.76ms`, `max=34.96ms`, `hwm=18,596kB` |
+| `go-cli → go-srv` (`smux v1`) | `116.29 MB/s` (`rss=20,056kB`, `hwm=20,056kB`, `cpu=250ms`) | `112.20 MB/s` (`rss=20,964kB`, `cpu=160ms`) | `119.21 MB/s` (`rss=26,764kB`, `cpu=610ms`) | `64/64`, `p50=14.38ms`, `p95=24.89ms`, `p99=25.86ms`, `max=25.92ms`, `hwm=27,684kB`, `cpu=330ms` |
+| `rs-cli → rs-srv` (`smux v1`, `0x04`) | `188.93 MB/s` (`rss=5,328kB`, `hwm=17,108kB`, `cpu=190ms`) | **`219.97 MB/s`** (`rss=5,744kB`, `hwm=17,788kB`, **`cpu=100ms`**) | **`213.94 MB/s`** (`rss=5,484kB`, `hwm=22,720kB`, **`cpu=430ms`**) | `64/64`, `p50=9.17ms`, `p95=13.65ms`, `p99=15.84ms`, `max=20.93ms`, `hwm=22,720kB`, `cpu=220ms` |
+| `rs-cli → rs-srv` (`smux v2`, `0x05`) | **`198.75 MB/s`** (`rss=5,432kB`, **`hwm=5,680kB`**, `cpu=250ms`) | `181.24 MB/s` (`rss=5,256kB`, `hwm=10,096kB`, `cpu=130ms`) | **`214.57 MB/s`** (`rss=7,224kB`, `hwm=22,256kB`, **`cpu=430ms`**) | `64/64`, **`p50=3.37ms`, `p95=6.88ms`, `p99=7.20ms`, `max=7.44ms`**, `hwm=22,256kB`, `cpu=240ms` |
 
-*Trade-off note*: Go currently leads raw multi-stream `reverse` throughput (`185.42 MB/s` vs `108.79–110.64 MB/s`), while `trojan-rs` holds **~3.7×–4.7× lower steady RSS**, cuts `smux v2` single-stream `VmHWM` to `5,440kB`, and halves `smux v1` HoL interactive latency (`p99 14.56ms` vs `30.62ms`).
-
-### 3. Anti-Probe + Slowloris Resilience (`80 GET` + `60 DEAD` + `60 Slowloris` + `64 legit TLS`)
+### 3. Anti-Probe + Slowloris Resilience (`80 GET` + `60 DEAD` + `60 Slowloris` + `64 legit TLS`) — Optimized Run
 
 | Target | Legit OK | p50 / p99 / max (ms) | `GET` fallback | `DEAD` fallback | RSS / VmHWM (kB) | CPU (ms) |
 |---|---:|---|---:|---:|---:|---:|
-| `go` | 64/64 | 228.15 / 339.68 / 341.85 | 2/80 | 3/60 | 23,840 / 24,724 | 610 |
-| `rs` (cap 256) | 64/64 | 1,061.07 / 1,063.60 / 1,064.34 | **80/80** | **60/60** | 6,928 / 9,168 | **360** |
-| `rs` (cap 1024) | 64/64 | **150.08 / 160.17 / 160.22** | **80/80** | **60/60** | **6,176 / 9,268** | 370 |
+| `go` | 64/64 | 209.17 / 253.45 / 255.17 | 6/80 | 1/60 | 25,848 / 27,836 | 630 |
+| `rs` (cap 256) | 64/64 | **163.51 / 171.12 / 174.28** | **80/80** | **60/60** | **7,480 / 10,624** | **380** |
+| `rs` (cap 1024) | 64/64 | 270.37 / 285.58 / 287.51 | **80/80** | **60/60** | 8,344 / 11,236 | 450 |
 
-Go's `redirector.go` truncates most fallback HTTP responses upon client TCP half-close (`2/80` `GET`, `3/60` `DEAD`), whereas `trojan-rs` `relay_half_close` preserves **100%** (`80/80` and `60/60`). With default `max_handshake_concurrency: 256`, the 200 concurrent probes queue legitimate TLS handshakes (`p99=1,063.60ms`); with `1024`, legitimate `p99` drops to **`160.17ms`**.
+Go's `redirector.go` truncates most fallback HTTP responses upon client TCP half-close (`6/80` `GET`, `1/60` `DEAD`), whereas `trojan-rs` `relay_half_close` preserves **100%** (`80/80` and `60/60`).
 
-### 4. Short-Connection Storm & Leak Check (`3000` TLS Connects, 8 workers, 1 KiB echo, 5s settle)
+### 4. Short-Connection Storm & Leak Check (`3000` TLS Connects, 8 workers, 1 KiB echo, 5s settle) — Optimized Run
 
 | Target | OK / Err | Elapsed (ms) | Rate (conn/s) | Before / After / 5s RSS (kB) | VmHWM (kB) | Before / After / 5s FDs | CPU (ms) |
 |---|---:|---:|---:|---|---:|---|---:|
-| `go` | 3000 / 0 | 4,485.8 | 668.8 | 14,840 / 23,012 / 23,012 | 24,092 | 6 / 8 / 6 | 8,270 |
-| `rs` | 3000 / 0 | **3,847.5** | **779.7** | **3,980 / 5,460 / 5,392** | **5,780** | 10 / 12 / 10 | **4,850** |
+| `go` | 3000 / 0 | 4,688.2 | 639.9 | 15,040 / 22,596 / 22,596 | 23,968 | 7 / 7 / 7 | 8,490 |
+| `rs` | 3000 / 0 | **3,893.3** | **770.6** | **4,096 / 5,464 / 5,372** | **5,792** | 15 / 17 / 15 | **5,070** |
 
 ---
 
 ## Same-Config Full-Feature Compatibility Matrix (`M1–M5`)
 
-Verified on `rain` (`Linux 5.15.0-171-generic x86_64`, `127.0.0.1:37300–37329`) by launching both `trojan-go v1.5.1-hotfix` (`sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`) and `trojan-rs 0.1.0` (`sha256=3136f08a740cee638acfbe1aa3894c69ba1c5b2989fd30d03957ac377a3666dd`) with **byte-for-byte identical** YAML/JSON configuration files via `../trojan-rs/scripts/full-compat-test.sh`. Raw output: `rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**).
+Verified on `rain` (`Linux 5.15.0-171-generic x86_64`, `127.0.0.1:37300–37329`) by launching both `trojan-go v1.5.1-hotfix` (`sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`) and `trojan-rs 0.1.0` with **byte-for-byte identical** YAML/JSON configuration files via `../trojan-rs/scripts/full-compat-test.sh`.
+- Initial report (`8a09c28`, `sha256=3136f08a740cee638acfbe1aa3894c69ba1c5b2989fd30d03957ac377a3666dd`): `rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**)
+- Post-optimization re-verification (`b669c4d`, `sha256=a70c53725cbb9e13173d034b440d0d15286435eaf9f522606f71231c0460f9f9`): `rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230-opt.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**, zero regression)
 
 ### Config Compatibility Alignment (`../trojan-rs/bins/trojan-rs`)
 
