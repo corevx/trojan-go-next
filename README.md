@@ -1,294 +1,141 @@
-# Trojan-Go-Next
+# Trojan-Go-Next (V2 Architecture Guide)
 
-**[简体中文](README_cn.md) | English**
+[简体中文](README_cn.md) | [English](README.md) | [V1 Archive (EN)](README.v1.md) | [V1 归档 (ZH)](README_cn.v1.md)
 
-A complete Trojan proxy implementation in Go, compatible with the original Trojan protocol and configuration format. Secure, efficient, lightweight, and easy to use.
+> **V2 Positioning**: This repository hosts the **V1 Go engine** (`trojan-go-next` **`v1.5.1`**), now operating in a **dual-track, dual-repository** architecture alongside the standalone, protocol-compatible **V2 Rust engine** ([`../trojan-rs`](../trojan-rs/README.md), **`v0.1.0`**). Neither repository replaces or forces removal of the other: keep Go for full proxy features, uTLS fingerprints, and Windows deployments; adopt Rust as a drop-in, memory-safe Tier 1 server/cascade core (including `/etc/tg-ops/config.yaml` compatibility).
 
-Trojan-Go-Next supports [multiplexing](#multiplexing) to improve concurrency performance, a built-in [routing module](#routing) for traffic splitting, [CDN traffic relay](#websocket) via WebSocket over TLS, [secondary encryption](#shadowsocks-aead-encryption) using Shadowsocks AEAD, and pluggable [transport layer plugins](#transport-plugin).
+---
 
-Pre-built binaries are available on the [Release page](https://github.com/corevx/trojan-go-next-next/releases). Just download, extract, and run — no additional dependencies required.
+## V1 → V2 Architecture Evolution
 
-For questions, bug reports, or suggestions, join the [Telegram group](https://t.me/trojan_go_chat).
+```mermaid
+flowchart TB
+    subgraph Clients["Clients & Field Nodes"]
+        C1["Legacy frpbin opsagent (Go v1.1.0 / ws_plain TextFrame)"]
+        C2["trojan-go-next Client (Go v1.5.1 / uTLS / REALITY)"]
+        C3["trojan-rs Client / Cascade (Rust v0.1.0)"]
+    end
 
-**Full documentation: [Trojan-Go-Next Docs](https://corevx.github.io/trojan-go-next-next)**
+    subgraph V1["V1 Track: trojan-go-next (Go v1.5.1, this repo)"]
+        V1_TLS["TLS / ShadowTLS v3 / ws & ws_plain (custom RFC6455 framer)"]
+        V1_PROTO["Trojan + reverse (5-frame) + smux v1 + frameshape"]
+        V1_ECO["SOCKS5 / HTTP / TProxy / Dokodemo / Shadowsocks / Router / gRPC"]
+        V1_TLS --> V1_PROTO --> V1_ECO
+    end
 
-## Features
+    subgraph V2["V2 Track: trojan-rs (Rust v0.1.0, ../trojan-rs)"]
+        V2_TLS["transport-tls (tokio-rustls + aws-lc-rs / tls-ring + hot-reload + pin)"]
+        V2_WS["ws-lite (zero-copy RFC6455, non-UTF-8 TextFrame compat)"]
+        V2_PROTO["trojan-proto (64KiB RewindStream + CT SHA-224 + reverse + ZeroizeOnDrop)"]
+        V2_SMUX["smux-shaped (smux v1/v2 + ChaCha20Rng frameshape + single-frame coalesce)"]
+        V2_TLS --> V2_WS --> V2_PROTO --> V2_SMUX
+    end
 
-### Compatible with Original Trojan
-
-- TLS tunnel transport
-- UDP proxy
-- Transparent proxy (NAT mode, see [iptables setup](https://github.com/shadowsocks/shadowsocks-libev/tree/v3.3.1#transparent-proxy))
-- Anti-GFW passive/active detection mechanisms
-- MySQL data persistence
-- MySQL user authentication
-- User traffic statistics and quota limits
-
-### Extended Features
-
-- Easy mode for quick deployment
-- Socks5 / HTTP proxy auto-detection
-- TProxy-based transparent proxy (TCP / UDP)
-- Cross-platform, no special dependencies
-- Multiplexing (smux) for lower latency and higher concurrency
-- Custom routing module for traffic splitting and ad blocking
-- WebSocket transport for CDN relay and anti-GFW MITM attacks
-- TLS fingerprint spoofing against TLS Client Hello inspection
-- gRPC API for user management and speed limiting
-- Pluggable transport layer (replace TLS with other protocols or plaintext)
-- Shadowsocks SIP003 plugin support
-- YAML configuration format support
-
-### GUI Clients
-
-Trojan-Go-Next server is compatible with all clients that support the standard Trojan protocol. The following actively maintained clients work with Trojan-Go-Next:
-
-- [v2rayN](https://github.com/2dust/v2rayN) — Windows / macOS / Linux client (Xray / sing-box core)
-- [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) — Cross-platform client (Windows / macOS / Linux) based on Mihomo
-- [NekoBox for Android](https://github.com/MatsuriDayo/NekoBoxForAndroid) — Android client based on sing-box
-- [ShadowRocket](https://apps.apple.com/app/shadowrocket/id932747118) — iOS client
-- [sing-box](https://github.com/SagerNet/sing-box) — Universal proxy platform (CLI / library)
-
-> **Note:** The above clients support the standard Trojan protocol. Trojan-Go-Next extensions (WebSocket transport, smux multiplexing, Shadowsocks AEAD secondary encryption) require running the `trojan-go-next` binary directly. The previous GUI clients with built-in Trojan-Go-Next core ([Qv2ray](https://github.com/Qv2ray/Qv2ray) and [Igniter-Go](https://github.com/p4gefau1t/trojan-go-next-android)) are no longer maintained.
-
-## Quick Start
-
-### Easy Mode
-
-Server:
-
-```shell
-sudo ./trojan-go-next -server -remote 127.0.0.1:80 -local 0.0.0.0:443 \
-    -key ./your_key.key -cert ./your_cert.crt -password your_password
+    C1 -->|"Tier 1 byte-compatible"| V1_TLS
+    C1 -->|"Drop-in tg-ops replacement"| V2_TLS
+    C2 <-->|"Cross-repo verified"| V2_TLS
+    C3 <-->|"Cross-repo verified"| V1_TLS
 ```
 
-Client:
+### What Changed in `v1.5.1` (Go V1 Track Hotfix)
 
-```shell
-./trojan-go-next -client -remote example.com:443 -local 127.0.0.1:1080 \
-    -password your_password
+Merged to `main` at `4111bb9` (after full Docker E2E & cross-repo interop validation):
+
+1. **`statistic/memory/memory.go` (`AddIP` quota bypass fix)**: Initialized per-IP reference count to `1` instead of `0`. Two concurrent connections from the same IP now keep the slot occupied after the first closes, continue rejecting distinct IPs under quota, and release the slot only when the last connection closes.
+2. **`tunnel/trojan/server.go` (56B credential leak fix)**: Added `hashPrefix` (8-byte prefix, matching `tunnel/reverse/server.go`) so connection-close `INFO` logs emit `user=<8B>` instead of the full 56-byte SHA-224 wire credential.
+3. **`tunnel/websocket/framer.go` (3 P0 fixes)**:
+   - Server-side `WriteBuffers` now prepends a single unmasked `FIN+opBinary (0x82)` RFC 6455 frame header via `encodeBinaryHeader`, handles empty vectors (`0, nil`), avoids mutating caller slices, and returns payload bytes written (excluding the frame header).
+   - Converted `readClosed` to `atomic.Bool`, eliminating the cross-lock data race between `Read` (`readMu`) and `Close` (`writeMu`).
+   - Rejected fragmented control frames (`!h.fin` for `opPing`/`opPong`/`opClose`) before payload allocation per RFC 6455 §5.5.
+
+---
+
+## Protocol Compatibility Matrix
+
+| Tier | Protocol / Capability | Go `trojan-go-next` (`v1.5.1`) | Rust `trojan-rs` (`v0.1.0`) | Notes |
+|---|---|---|---|---|
+| **Tier 1 (Verified)** | TLS 1.2/1.3 + same-port fallback | `crypto/tls`, hot-reload, `fallback_addr` | `tokio-rustls` + `aws-lc-rs` (opt. `tls-ring`), hot-reload, `cert_pin_sha256` (disables TLS 1.3 resumption) | Rust preserves HTTP response on client TCP half-close (`relay_half_close`); Go `redirector.go` closes both ways on EOF |
+| **Tier 1 (Verified)** | WebSocket (`wss` + `ws_plain`) | Custom RFC 6455 framer; `ws_plain` via `transport-plugin.type: plaintext` | `ws-lite`: reads `opText`/`opBinary` without UTF-8 check (compat with `v1.1.0` `ws_plain`), writes `opBinary`, bounded `pending_ctrl = 32` | Cross-container tested in both directions |
+| **Tier 1 (Verified)** | Trojan header / UDP / Mux (`simplesocks`) | `0x01` Connect, `0x03` UDP, `0x04` Reverse, `0x7f` Mux | `0x01` Connect, `0x03` UDP (`8192B` cap), `0x04` Reverse, `0x05` ReverseV2, `0x7f` Mux (`read_simplesocks_header`, no trailing CRLF) | Constant-time SHA-224 auth in Rust; 8B prefix logging in both |
+| **Tier 1 (Verified)** | `reverse` 5-frame + ACL + `smux` | `smux v1` + `frameshape` + `keepalive_jitter` | `smux v1` (`0x04`) + `v2` (`0x05`) + `ChaCha20Rng` `frameshape`, single-buffer `[8B hdr \| payload]` writes, optional `same_user_preempt` | Single-frame coalesce in Rust removes the 8B TLS record header fingerprint |
+| **Tier 1 (Verified)** | Config compatibility | JSON & YAML (`example/server.yaml`) | Native YAML & JSON (`/etc/tg-ops/config.yaml`, `kebab-case` & `snake_case` aliases) | Rust CLI supports `-c <config>` and `--check-config` |
+| **Tier 2 (Go only / Roadmap)** | ShadowTLS v3 server, REALITY outbound, uTLS client fingerprints | Built-in (`full` build tag) | Planned optional features (isolated outside core MVP) | Keep Go when uTLS/ShadowTLS/REALITY is required |
+| **Tier 3 (Go only / Out of Scope in Rust)** | SOCKS5 / HTTP / TProxy / Dokodemo, Shadowsocks AEAD, GeoIP/GeoSite router, gRPC API | Built-in (`full` build tag) | Intentionally excluded to keep core minimal | Use Go for full general-purpose proxy nodes |
+
+---
+
+## Verified V1 vs V2 Comparison
+
+Only facts and measurements verified directly on this machine (`linux/arm64` Docker 29.8.2 & `darwin/arm64` host) are listed below:
+
+| Dimension | Go `trojan-go-next` (`v1.5.1`) | Rust `trojan-rs` (`v0.1.0`) |
+|---|---|---|
+| Safety model | Go runtime + `v1.5.1` P0 fixes (`-race` clean on `memory`/`trojan`/`websocket`/`reverse`) | `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]`, `ZeroizeOnDrop`, `ConstantTimeEq` |
+| Static/release binary | **17 MB** (`linux/arm64`, `CGO_ENABLED=0 -tags "full" -trimpath`) | **5.0 MiB** (`darwin/arm64`, `--release`, LTO thin + strip) |
+| Docker test image | `trojan-go:v1.5.1-test` (**53.6 MB**, `alpine:3.20` + geo data) | `trojan-rs:v0.1.0-test` (**112 MB**, `debian:bookworm-slim`, non-root UID 10001) |
+| HTTP/1.1 fallback half-close | Observed truncated (`redirector.go` closes both ways on EOF) | Preserved (`relay_half_close` via `shutdown()`) |
+| Anti-probing / Concurrency | `RewindConn`, 4B hex prefix fast-fail | 64 KiB `RewindStream`, incremental `HeaderScanner` (`DEAD`/`GET` parity), 2.5s sniff window, `handshake_sem` + `fallback_sem` (256) |
+| Credential hygiene | `user=<8B>` / `hash=<8B>` in logs (0 full 56B hashes verified in container logs) | `ZeroizeOnDrop` + digest-only cert snapshot + `Zeroizing` key reads (0 full 56B hashes / 0 passwords in debug logs) |
+| Cross-repo Docker interop | Verified (Direction A & B, TLS/WSS/`ws_plain` Connect + Reverse + `frameshape`) | Verified (Direction A & B + half-close fallback + log audit) |
+| Recommended role | General proxy ecosystem, ShadowTLS/REALITY/uTLS, Windows nodes | Drop-in `tg-ops` Linux server / cascade core |
+
+---
+
+## Quick Start & Verified Commands
+
+### 1. Local Build & Test (`trojan-go-next` V1, this repo)
+
+```bash
+# Run race detector on the hotfixed packages
+GOFLAGS=-p=2 go test -race -count=1 ./statistic/memory/... ./tunnel/trojan/... ./tunnel/websocket/... ./tunnel/reverse/...
+
+# Full test suite (SHADOWSOCKS_SF_CAPACITY="-1" is required; see Makefile)
+make test
+
+# Cross-compile static linux/arm64 binary using vendored dependencies
+mkdir -p build
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+  -mod=vendor -tags "full" -trimpath \
+  -ldflags="-s -w -buildid= -X github.com/p4gefau1t/trojan-go/constant.Version=v1.5.1 -X github.com/p4gefau1t/trojan-go/constant.Commit=$(git rev-parse HEAD)" \
+  -o build/trojan-go-next .
 ```
 
-### Config File Mode
+### 2. Docker Build (`Dockerfile.runtime` / `Dockerfile`)
 
-```shell
-./trojan-go-next -config config.json
+For offline or private-module builds, copy `geoip.dat`, `geosite.dat`, and `geoip-only-cn-private.dat` alongside `build/trojan-go-next` and package with `Dockerfile.runtime`:
+
+```bash
+docker build -f Dockerfile.runtime -t trojan-go:v1.5.1-test build/
+docker run --rm --entrypoint /usr/local/bin/trojan-go-next trojan-go:v1.5.1-test -version
 ```
 
-### URL Mode
+`ws_plain` server mode in `trojan-go-next` requires `transport-plugin: { enabled: true, type: plaintext }` together with `websocket.enabled: true`. Standard TLS/WSS/`reverse` configuration examples live in [`example/server.yaml`](example/server.yaml) and [`example/server.json`](example/server.json).
 
-```shell
-./trojan-go-next -url 'trojan-go-next://password@cloudflare.com/?type=ws&path=%2Fpath&host=your-site.com'
+### 3. Dual-Track V2 Rust Engine & Cross-Container Interop (`../trojan-rs`)
+
+```bash
+cd ../trojan-rs
+cargo test --workspace
+cargo build --release
+docker build -t trojan-rs:v0.1.0-test .
+
+# Requires local trojan-rs:v0.1.0-test and trojan-go:v1.5.1-test images
+./scripts/docker-interop-test.sh
 ```
 
-### Docker
+Verified Docker interop coverage (`./scripts/docker-interop-test.sh`, cleans up all containers and networks via `trap`):
+- **Go client → Rust server**: TLS Connect (32 KiB), WSS Connect, `ws_plain` Connect, TLS `reverse` + `frameshape` (64 KiB), `ws_plain` `reverse` (32 KiB), HTTP/1.1 fallback half-close (`GET /` and `DEAD /`), and zero-56B-hash debug-log audit.
+- **Rust client → Go server**: TLS `reverse` + `frameshape` (64 KiB) and `ws_plain` `reverse` (32 KiB).
 
-```shell
-docker run --name trojan-go-next -d \
-    -v /etc/trojan-go-next/:/etc/trojan-go-next \
-    --network host \
-    ghcr.io/corevx/trojan-go-next-next
-```
+---
 
-Or with a custom config path:
+## Documentation & Archives
 
-```shell
-docker run --name trojan-go-next -d \
-    -v /path/to/host/config:/path/in/container \
-    --network host \
-    ghcr.io/corevx/trojan-go-next-next \
-    /path/in/container/config.json
-```
-
-## Configuration
-
-### Minimal Server (`server.json`)
-
-```json
-{
-  "run_type": "server",
-  "local_addr": "0.0.0.0",
-  "local_port": 443,
-  "remote_addr": "127.0.0.1",
-  "remote_port": 80,
-  "password": ["your_password"],
-  "ssl": {
-    "cert": "your_cert.crt",
-    "key": "your_key.key",
-    "sni": "www.example.com"
-  }
-}
-```
-
-### Minimal Client (`client.json`)
-
-```json
-{
-  "run_type": "client",
-  "local_addr": "127.0.0.1",
-  "local_port": 1080,
-  "remote_addr": "www.example.com",
-  "remote_port": 443,
-  "password": ["your_password"]
-}
-```
-
-### YAML Format (`client.yaml`)
-
-```yaml
-run-type: client
-local-addr: 127.0.0.1
-local-port: 1080
-remote-addr: www.example.com
-remote-port: 443
-password:
-  - your_password
-```
-
-## Feature Details
-
-> Using any of the extended features below (multiplexing, WebSocket, etc.) will break compatibility with the original Trojan.
-
-### WebSocket
-
-Enable WebSocket in both client and server config to relay traffic through a CDN:
-
-```json
-"websocket": {
-    "enabled": true,
-    "path": "/your-websocket-path",
-    "hostname": "www.example.com"
-}
-```
-
-The server supports WebSocket and plain Trojan traffic simultaneously. Clients without WebSocket config still work. Both sides must use Trojan-Go-Next to actually use WebSocket transport.
-
-### Multiplexing
-
-Reduces TCP/TLS handshake overhead by multiplexing connections over a single TLS tunnel (based on [smux](https://github.com/xtaci/smux)). Enable on the client side only — the server auto-detects.
-
-> Mux does not increase raw throughput, but lowers latency and improves experience under high concurrency (e.g., image-heavy web pages).
-
-```json
-"mux": {
-    "enabled": true
-}
-```
-
-### Routing
-
-Built-in routing module with three policies:
-
-- **Proxy** — route through the TLS tunnel
-- **Bypass** — connect directly
-- **Block** — drop the connection
-
-```json
-"router": {
-    "enabled": true,
-    "bypass": ["geoip:cn", "geoip:private", "full:localhost"],
-    "block": ["cidr:192.168.1.1/24"],
-    "proxy": ["domain:google.com"],
-    "default_policy": "proxy"
-}
-```
-
-### Shadowsocks AEAD Encryption
-
-Secondary encryption of Trojan traffic to prevent CDN inspection:
-
-```json
-"shadowsocks": {
-    "enabled": true,
-    "password": "my-password"
-}
-```
-
-Must be enabled on both server and client with the same password.
-
-### Transport Plugin
-
-Pluggable transport layer with Shadowsocks SIP003 plugin support. Example with `v2ray-plugin`:
-
-> **This config is for demonstration only — not secure.**
-
-Server:
-
-```json
-"transport_plugin": {
-    "enabled": true,
-    "type": "shadowsocks",
-    "command": "./v2ray-plugin",
-    "arg": ["-server", "-host", "www.example.com"]
-}
-```
-
-Client:
-
-```json
-"transport_plugin": {
-    "enabled": true,
-    "type": "shadowsocks",
-    "command": "./v2ray-plugin",
-    "arg": ["-host", "www.example.com"]
-}
-```
-
-## Build
-
-> Requires Go >= 1.14
-
-```shell
-git clone https://github.com/corevx/trojan-go-next-next.git
-cd trojan-go-next
-make
-make install  # optional: install systemd service
-```
-
-Or build directly:
-
-```shell
-go build -tags "full"
-```
-
-Cross-compile examples:
-
-```shell
-# Windows 64-bit
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags "full"
-
-# macOS Apple Silicon
-CGO_ENABLED=0 GOOS=macos GOARCH=arm64 go build -tags "full"
-
-# Linux 64-bit
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "full"
-
-# Minimal client for MIPS (router/IoT)
-CGO_ENABLED=0 GOOS=linux GOARCH=mips go build -tags "client" -trimpath -ldflags "-s -w -buildid="
-```
-
-Build tags: `full` (everything), `mini` (client+server+forward+nat+mysql), or individual: `client`, `server`, `forward`, `nat`, `custom`, `api`, `mysql`, `other`.
-
-## Architecture
-
-Trojan-Go-Next uses a **pluggable tunnel stack** where each layer wraps the next. Tunnels register via `init()` in `tunnel/`. Five proxy modes compose different tunnel stacks:
-
-| Mode    | Inbound              | Outbound       | Notes              |
-|---------|----------------------|----------------|---------------------|
-| CLIENT  | socks+http adapter   | tunnel stack   | Standard client     |
-| SERVER  | tls/ws (branching)   | freedom/router | Standard server     |
-| FORWARD | dokodemo (any-addr)  | tunnel stack   | Port forwarding     |
-| NAT     | tproxy (Linux-only)  | tunnel stack   | Transparent proxy   |
-| CUSTOM  | user-defined         | user-defined   | Full control        |
-
-## Acknowledgements
-
-- [Trojan](https://github.com/trojan-gfw/trojan)
-- [V2Fly](https://github.com/v2fly)
-- [utls](https://github.com/refraction-networking/utls)
-- [smux](https://github.com/xtaci/smux)
-- [go-tproxy](https://github.com/LiamHaworth/go-tproxy)
+- **V1 Originals (preserved verbatim)**: [`README.v1.md`](README.v1.md) (English), [`README_cn.v1.md`](README_cn.v1.md) (简体中文)
+- **Project Engineering Guides**: [`CLAUDE.md`](CLAUDE.md), [`AGENTS.md`](AGENTS.md)
+- **V2 Rust Sibling Repo**: [`../trojan-rs/README.md`](../trojan-rs/README.md)
+- **Configuration Templates**: [`example/server.yaml`](example/server.yaml), [`example/client.yaml`](example/client.yaml), [`example/server.json`](example/server.json), [`example/client.json`](example/client.json)
 
 ## License
 
-[GPL-3.0](LICENSE)
+Licensed under GNU General Public License v3.0. See [`LICENSE`](LICENSE).
